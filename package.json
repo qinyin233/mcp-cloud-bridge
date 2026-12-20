@@ -4,6 +4,14 @@
   "description": "Zero-dependency dual-port local MCP bridge connecting local AI coding agents to remote cloud AI agents via MCP Events, with hardened workspace sandboxing, multi-provider isolation, two-layer session continuation, and multimodal transfer.",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://github.com/qinyin233/mcp-cloud-bridge#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qinyin233/mcp-cloud-bridge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/qinyin233/mcp-cloud-bridge/issues"
+  },
   "keywords": [
     "mcp",
     "model-context-protocol",

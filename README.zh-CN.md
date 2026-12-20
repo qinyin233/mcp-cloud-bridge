@@ -2,7 +2,8 @@
 
 [English](./README.md) | **简体中文**
 
-[![CI](https://img.shields.io/badge/node-%3E%3D22.5%20(Node%2024%20LTS)-brightgreen)](#运行要求)
+[![CI](https://github.com/qinyin233/mcp-cloud-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/qinyin233/mcp-cloud-bridge/actions/workflows/ci.yml)
+[![Node](https://img.shields.io/badge/node-%3E%3D22.5%20(Node%2024%20LTS)-brightgreen)](#运行要求)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-blue)](#核心特性)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
 
@@ -68,7 +69,7 @@ flowchart LR
 ### 1. 克隆并运行测试
 
 ```bash
-git clone https://github.com/<your-username>/mcp-cloud-bridge.git
+git clone https://github.com/qinyin233/mcp-cloud-bridge.git
 cd mcp-cloud-bridge
 npm test
 ```
