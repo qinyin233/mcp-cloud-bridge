@@ -1,0 +1,14 @@
+config.json
+data/
+certs/
+bin/
+cloudflared/
+*.db
+*.db-shm
+*.db-wal
+*.pem
+*.key
+*.log
+node_modules/
+.DS_Store
+Thumbs.db

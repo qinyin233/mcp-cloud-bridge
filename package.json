@@ -1,0 +1,28 @@
+{
+  "name": "mcp-cloud-bridge",
+  "version": "1.0.0",
+  "description": "Zero-dependency dual-port local MCP bridge connecting local AI coding agents to remote cloud AI agents via MCP Events, with hardened workspace sandboxing, multi-provider isolation, two-layer session continuation, and multimodal transfer.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "mcp-events",
+    "ai-agents",
+    "subagent",
+    "cloudflare-tunnel",
+    "bridge",
+    "sandbox"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node --no-warnings=ExperimentalWarning src/server.mjs",
+    "test": "node --no-warnings=ExperimentalWarning --test --test-timeout=120000 test/e2e.test.mjs test/security.test.mjs",
+    "setup-auth": "node --no-warnings=ExperimentalWarning scripts/setup-auth.mjs --install",
+    "check-auth": "node --no-warnings=ExperimentalWarning scripts/setup-auth.mjs --check",
+    "waf": "node --no-warnings=ExperimentalWarning scripts/cloudflare-waf.mjs",
+    "rotate-secret": "node scripts/rotate-secret.mjs"
+  }
+}

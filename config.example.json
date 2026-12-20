@@ -1,0 +1,86 @@
+{
+  "host": "127.0.0.1",
+  "localPort": 18765,
+  "remotePort": 18766,
+  "defaultProvider": "openai",
+  "localTokens": {},
+  "providers": {
+    "openai": {
+      "enabled": true,
+      "secret": "REPLACE_WITH_SETUP_AUTH",
+      "egressKey": "openai",
+      "allowedWebhookHosts": [
+        "connectors.api.openai.com"
+      ],
+      "defaultModel": "auto",
+      "defaultReasoningEffort": "auto"
+    },
+    "claude": {
+      "enabled": false,
+      "secret": "REPLACE_WITH_SETUP_AUTH",
+      "egressKey": "claude",
+      "allowedWebhookHosts": [],
+      "defaultModel": "auto",
+      "defaultReasoningEffort": "auto"
+    },
+    "grok": {
+      "enabled": false,
+      "secret": "REPLACE_WITH_SETUP_AUTH",
+      "egressKey": "grok",
+      "allowedWebhookHosts": [],
+      "defaultModel": "auto",
+      "defaultReasoningEffort": "auto"
+    }
+  },
+  "dbPath": "./data/bridge.db",
+  "publicBaseUrl": "https://bridge.example.com",
+  "defaultModel": "auto",
+  "defaultReasoningEffort": "auto",
+  "subscriptionTtlHours": 168,
+  "webhookTimeoutMs": 15000,
+  "webhookMaxRetries": 3,
+  "allowedWorkspaceRoots": [],
+  "allowWorkspaceWrite": true,
+  "allowCommandExec": true,
+  "maxHttpBodyBytes": 25165824,
+  "remoteTls": {
+    "enabled": false,
+    "certPath": "./certs/fullchain.pem",
+    "keyPath": "./certs/privkey.pem",
+    "minVersion": "TLSv1.2"
+  },
+  "security": {
+    "expectedPublicHost": "bridge.example.com",
+    "trustLocalProxy": true,
+    "allowBearerRoute": false,
+    "stealth404": true,
+    "allowedClientCidrs": [],
+    "rateLimitPerMinute": 300,
+    "authFailThreshold": 5,
+    "authFailWindowMs": 600000,
+    "authBanMinutes": 15
+  },
+  "readOnlyLimits": {
+    "maxFileBytes": 262144,
+    "maxLinesPerRead": 1500,
+    "maxListEntries": 1000,
+    "maxSearchMatches": 500,
+    "maxSearchFiles": 10000,
+    "maxSearchFileBytes": 2097152
+  },
+  "writeLimits": {
+    "maxFileBytes": 2097152,
+    "maxWritesPerTask": 150,
+    "maxTotalBytesPerTask": 20971520
+  },
+  "mediaLimits": {
+    "maxMediaBytes": 10485760,
+    "maxAttachmentsPerTask": 8
+  },
+  "execLimits": {
+    "maxCommandsPerTask": 100,
+    "defaultTimeoutSeconds": 120,
+    "maxTimeoutSeconds": 900,
+    "maxOutputBytes": 131072
+  }
+}
