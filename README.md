@@ -3,79 +3,142 @@
 **English** | [简体中文](./README.zh-CN.md)
 
 [![CI](https://github.com/qinyin233/mcp-cloud-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/qinyin233/mcp-cloud-bridge/actions/workflows/ci.yml)
-[![Node](https://img.shields.io/badge/node-%3E%3D22.22.1%20(Node%2024%20LTS)-brightgreen)](#requirements)
-[![Dependencies](https://img.shields.io/badge/dependencies-0-blue)](#highlights)
-[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
+[![Release](https://img.shields.io/github/v/release/qinyin233/mcp-cloud-bridge)](https://github.com/qinyin233/mcp-cloud-bridge/releases/latest)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.22.1-brightgreen)](#quick-start)
+[![License MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
 
-A **zero-dependency, dual-port local MCP bridge** that connects local coding agents to **remote cloud agents** through **MCP Events (`2026-07-28`)**. A local client can dispatch work, guide a running worker, review its changes and collect its verbatim result.
+Delegate work from a local MCP client to a cloud agent and collect its original reply, file changes and test results. The bridge runs on your machine using Node.js and SQLite, with no third-party npm dependencies.
 
----
+[Quick start](#quick-start) · [Upgrade](#upgrading-to-v121) · [Permissions](#delegating-permissions) · [Task groups](#task-groups-and-acceptance) · [Tools](#mcp-tool-reference) · [Security](./SECURITY.md)
 
-## Upgrading to v1.2.1
+**[v1.2.1](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.2.1)** adds permission delegation, retryable task claims and stronger checks for edits and test results. Coming from v1.0.0? You can now run a build and a review in parallel, ask a worker to repair a failed check, and inspect an isolated copy before merging selected files.
 
-- Use Node.js 22.22.1 or later. Refresh both tool lists. Before migrating a live legacy PID file, verify the executable, entry point, start time and ports, then stop that instance. The new scripts require an instance record before stopping a live process.
-- On every dispatch, followup or group request the local main agent sets `caller_mode` to its current effective permissions. Unsandboxed full access grants `full` to workspace tasks by default. Workspace-only write access maps to `write`. Read-only and unknown access map to `readonly`. Narrow the grant with `mode` for explicit user restrictions. Directory-scoped writes disable automatic shell access. The server checks this declaration against local policy and has no independent view of the caller's sandbox. Older clients can explicitly pass the effective `mode` instead.
-- An empty `allowedWorkspaceRoots` permits only tasks without workspaces. Local tokens grant administrative access. Commands run with the bridge account's OS permissions.
-- Claim once per task. Pass a fresh private random `claim_id` (16–128 letters, digits, underscores or hyphens) to `get_local_task` and reuse it on transport retries. After success, the task's `submit_token` also authorizes a reread. Send duplicate notifications to the same worker. Legacy callers can omit the key on initial claim. If the response is lost without a key, cancel and dispatch again locally.
-- An admitted, unclaimed task expires 1800 seconds after delivery attempts finish. Inspect `claim_deadline`. Redelivery of an unclaimed task renews the deadline. Pausing suspends expiry and resuming renews it. The scheduler checks at intervals of up to 30 seconds and cancels overdue tasks to release capacity. Claimed or running tasks are exempt. Set `unclaimedTaskTimeoutSeconds` to 1–604800 or 0 to disable.
-- Edits require UTF-8. Deletion requires a current write receipt, so old records or externally modified files cannot justify deletion. Redispatch changed path attachments after reviewing the new contents. For long lines use the search hit's `byteOffset` as `start_byte`, then follow `nextStartLine` and `nextStartByte`.
-- Run `npm run history -- --days 90` to preview database usage and eligible counts. Back up first. Adding `--apply` deletes eligible history, audit events and stale subscriptions. Connected active or recent sessions, branches, groups and retained copies are protected. Purging is manual. Each in-memory IP table holds up to `security.maxTrackedIps` addresses (default 8192).
-
-## Why `mcp-cloud-bridge`?
-
-Most remote MCP setups only let a cloud agent passively wait for a user to prompt it. `mcp-cloud-bridge` adds an **authenticated local control plane** and an **event-driven webhook push plane** so any local MCP-capable AI agent can autonomously dispatch tasks to remote cloud agents (single or multi-provider), let them inspect/edit/build/test inside a tightly scoped local workspace, and retrieve their verbatim results.
+## How it works
 
 ```mermaid
 flowchart LR
-    Local["Local MCP clients"]
-    subgraph LocalHost["Local Machine (127.0.0.1 Only)"]
-        P1["Port 18765 (/local/mcp)\nPer-Client Bearer Auth\nNEVER Tunneled"]
-        Core["mcp-cloud-bridge\nSQLite State · Workspace Tools · Audit"]
-        P2["Port 18766 (/<provider>/<secret>/mcp)\nEgress IP + Provider Secret"]
-        CF["cloudflared / Reverse Proxy"]
-    end
-    WAF["Cloudflare WAF\nPer-Provider Egress CIDR Allowlist"]
-    Cloud["Remote agents with MCP Events"]
-
-    Local <-->|"Loopback HTTP + Bearer"| P1
-    P1 <--> Core
-    Core <--> P2
-    P2 <--> CF
-    CF <-->|"Outbound HTTPS Tunnel"| WAF
-    WAF <-->|"MCP Tools + Signed Webhooks"| Cloud
+    Client["Local MCP client"] -->|"Bearer · 18765"| Bridge["Local bridge"]
+    Bridge -->|"Signed HTTPS event"| Cloud["Cloud agent"]
+    Cloud -->|"Remote MCP over HTTPS"| Edge["WAF"]
+    Edge -->|"Tunnel"| Proxy["cloudflared"]
+    Proxy -->|"Provider route · 18766"| Bridge
+    Bridge <--> State["SQLite and workspace tools"]
 ```
 
----
+**Check provider support first.** Automatic wake-up requires a remote runtime that can subscribe to MCP Events (`2026-07-28`) and receive signed HTTPS callbacks. Remote tool access alone does not guarantee this. The tunnel connects out from your machine, but the remote MCP URL is publicly addressable. Keep both listeners on loopback and **never forward the local control port `18765`**.
 
-## Highlights
+## Quick start
 
-- **Zero third-party dependencies**: Pure Node.js (`>= 22.22.1`, built-in `node:sqlite`, native `fetch`, `node:crypto`).
-- **Vendor-neutral routing** gives each configured `providers.<name>` its own secret, route, egress and webhook allowlists, tasks and subscriptions.
-- **Delegated access** follows the local caller’s current permissions with `readonly`, `write` and `full` presets.
-- **Two-layer session continuation** uses a recorded worker handle when available. A replacement worker can resume from a bounded SQLite checkpoint.
-- **Soft circuit-breaker & live cancellation (`bridge_cancel`)**: Atomically revokes task permissions, kills running local command process trees (`taskkill /T /F` on Windows, process group `SIGKILL` on Unix), and emits a signed `local_task.cancelled` webhook.
-- **Bidirectional multimodal support**: Pass images, PDFs, or audio via `attachments` on dispatch/follow-up, or let remote agents call `workspace_read_media` / `workspace_write_media` (up to 10 MiB per file, 24 MiB HTTP body).
-- **Hardened by default (Defense in Depth)**:
-  - Dual-port loopback isolation + per-client Bearer auth on `/local/mcp`
-  - Cloudflare WAF generator (`npm run waf`) + app-layer per-provider egress CIDR checks
-  - Outbound webhook host allowlist (`allowedWebhookHosts`, fail-closed), DNS private-IP anti-rebinding check, and HTTP `3xx` redirect blocking
-  - Terminal-state token retirement (write-once results, zero token reuse)
-  - Workspace symlink/traversal/secret/executable guardrails + full SQLite audit log (`bridge_audit_log`)
-- **Cross-platform**: Runs on Windows (auto-prefers PowerShell 7 `pwsh.exe` with UTF-8 without BOM, falls back to Windows PowerShell 5.1), Linux, and macOS (`/bin/sh`).
+### 1. Download and test
 
----
+Use Node.js **22.22.1 or later** with npm. The full test suite also needs Git and, on Windows, PowerShell 7 (`pwsh`). CI runs on Windows, Linux and macOS with Node.js 22.22.1 and 24.
 
-## Task groups and acceptance in v1.2.0
+Download the [ZIP](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.1/mcp-cloud-bridge-1.2.1.zip) or [tar.gz](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.1/mcp-cloud-bridge-1.2.1.tar.gz) and compare the digest with [SHA256SUMS.txt](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.1/SHA256SUMS.txt).
 
-Restart the bridge, reconnect local clients and refresh the remote MCP tool list. Check for `bridge_dispatch_group` locally and `shared_publish`, `shared_read`, `shared_list` and `send_message` remotely. Existing creation and cancellation subscriptions remain valid.
+| Platform | Calculate the SHA-256 digest |
+|---|---|
+| Windows PowerShell | `Get-FileHash .\mcp-cloud-bridge-1.2.1.zip -Algorithm SHA256` |
+| Linux | `sha256sum mcp-cloud-bridge-1.2.1.tar.gz` |
+| macOS | `shasum -a 256 mcp-cloud-bridge-1.2.1.tar.gz` |
+
+Extract the archive and run `npm test` from the extracted directory. No install or build step is required. To work from Git instead, run the following commands.
+
+```sh
+git clone --branch v1.2.1 https://github.com/qinyin233/mcp-cloud-bridge.git
+cd mcp-cloud-bridge
+npm test
+```
+
+### 2. Configure a provider and a local client
+
+Copy [config.example.json](./config.example.json) to `config.json`. The sample addresses are placeholders. Leave the secret placeholder for the setup script.
+
+| Setting | What to enter |
+|---|---|
+| `publicBaseUrl` and `security.expectedPublicHost` | A dedicated HTTPS origin and its hostname, for example `https://bridge.example.com` and `bridge.example.com`. |
+| `providers.provider_a.egressCidrs` | An array of the provider's published outbound CIDRs for MCP requests. Alternatively, point `egressKey` at a current list in [deploy/egress.json](./deploy/egress.json). |
+| `providers.provider_a.allowedWebhookHosts` | The provider's actual callback hostnames. An empty list blocks outbound event delivery. |
+| `allowedWorkspaceRoots` | Start with `[]` for a task without files. Add trusted absolute project paths when you need workspace tools. |
+
+Register the local HTTP server as `mcp-cloud-bridge` **before** running setup. For clients using `mcpServers`, merge this entry into the existing configuration. Leave out the authorization header for now.
+
+```json
+{
+  "mcpServers": {
+    "mcp-cloud-bridge": {
+      "url": "http://127.0.0.1:18765/local/mcp"
+    }
+  }
+}
+```
+
+```sh
+npm run setup-auth
+npm run check-auth
+```
+
+[Setup](./scripts/setup-auth.mjs) generates provider secrets, writes per-client Bearer headers into recognized settings with matching entries and restricts file permissions. It refuses to overwrite conflicting headers. If no client matches on a fresh install, configure the header manually as `Authorization: Bearer <value of localTokens.default>`. Local tokens grant administrative access. Keep them on the machine.
+
+### 3. Publish only the remote route
+
+1. Create a named Cloudflare Tunnel and route the dedicated hostname to it. Install `cloudflared` on `PATH` or in `bin/`. Keep the tunnel stopped while configuring access.
+2. Run `npm run waf`. Review `cloudflared/waf-rules.json` and deploy the rules for your zone. The generator only previews changes. For API deployment, set `CLOUDFLARE_ZONE_ID` and a scoped `CLOUDFLARE_API_TOKEN` with Zone WAF Edit, then run `npm run waf -- --apply`.
+3. Copy [the tunnel template](./docs/cloudflare-tunnel.example.yml) to `cloudflared/config.yml`. Set the tunnel UUID, credentials file, hostname and exact path for each enabled provider using its generated secret. Forward matching paths to `http://127.0.0.1:18766` and keep the final 404 rule. Protect the entire URL as a credential.
+4. Start the bridge and tunnel with the command for your OS. These examples use a tunnel named `mcp-cloud-bridge`.
+
+| Platform | Start both services |
+|---|---|
+| Windows | `pwsh -File ./deploy/windows/start-local.ps1 -TunnelName mcp-cloud-bridge` |
+| Linux or macOS | `TUNNEL_NAME=mcp-cloud-bridge sh deploy/unix/start-local.sh` |
+
+`npm start` runs the bridge alone. If you manage your own reverse proxy in trusted proxy mode, it must connect over loopback, preserve the configured host and overwrite `CF-Connecting-IP` with the verified client IP. `X-Forwarded-For` alone is insufficient.
+
+### 4. Send a first task
+
+1. Register `https://bridge.example.com/provider_a/<secret>/mcp` with the cloud runtime using your hostname and provider secret. Follow the [cloud agent instructions](./docs/cloud-agent-prompt.md) to subscribe to `local_task.created` and `local_task.cancelled`. The `local_task.control` event is optional.
+2. Reconnect your local client. Call `bridge_subscriptions` and check for an active creation subscription for your provider.
+3. Call `bridge_dispatch` with the arguments below. This example assumes a read-only caller and sends no workspace.
+
+```json
+{
+  "caller_mode": "readonly",
+  "prompt": "Reply with exactly BRIDGE_OK."
+}
+```
+
+Pass the returned `task_id` and `wait_seconds: 60` to `bridge_result`. Repeat while pending. Look for `status: completed`, `policy_ok: true` and `BRIDGE_OK` in `raw_result`. Expect `verification_ok: null` because this task has no acceptance criteria. If delivery fails, check `bridge_status` and the subscription before retrying with `bridge_redeliver`.
+
+## Upgrading to v1.2.1
+
+1. Finish active work. Verify the old process by its executable, entry point, start time and ports before stopping it. The new scripts require an instance record to stop a live process. Back up `config.json`, `data/`, custom egress lists, certificates and tunnel settings with the services stopped.
+2. Extract into a fresh directory. Carry over your settings and state, including any external database or retained workspace copies. Compare your configuration with the [example](./config.example.json). Keep existing provider names and secrets so routes and subscriptions still match. The new sample names are placeholders. An empty `allowedWorkspaceRoots` permits only tasks without workspaces.
+3. Run `npm run check-auth`. Review any pending changes before using `npm run setup-auth`. Restart with your usual launcher and refresh both MCP tool lists. Update the [local delegation instructions](./skills/cloud-subagent-bridge/SKILL.md) and [remote worker prompt](./docs/cloud-agent-prompt.md).
+4. Check for `bridge_dispatch_group` locally and `shared_publish`, `shared_read`, `shared_list` and `send_message` remotely. Verify active subscriptions before sending work. Existing unexpired creation and cancellation subscriptions remain usable.
+
+## Delegating permissions
+
+The local main agent sets the top-level `caller_mode` on every `bridge_dispatch`, `bridge_followup` and `bridge_dispatch_group` request. Choose it from the agent's **current** access. The bridge enforces the declaration and server configuration. It cannot inspect the caller's sandbox.
+
+| Main agent access | `caller_mode` | Default for an allowed workspace |
+|---|---|---|
+| Read-only or unknown | `readonly` | Read files |
+| Write access confined to the workspace | `write` | Read and edit files |
+| Unrestricted, unsandboxed access | `full` | Read, edit and run commands if enabled by policy |
+
+Honor narrower user instructions with `mode` on a task or group member. Setting `write_subdir` disables automatic shell access. Without `caller_mode` or an explicit grant, new tasks default to read-only and followups inherit prior permissions. Older clients can send the effective `mode` directly.
+
+**Commands run with the bridge account's OS permissions.** A worktree or snapshot separates edits. It does not confine a process to that copy. Use only trusted workspaces and workers for command execution.
+
+## Task groups and acceptance
 
 ### Dispatch and monitor a group
 
-Pass these arguments to `bridge_dispatch_group` after replacing the path with a trusted, allowed project root. `build` and `audit` may run together. `review` reads their published notes once both pass.
+This `bridge_dispatch_group` example assumes an unrestricted main agent and an allowed Python project. Replace the path and test command to match your project. Only `build` can run commands. The read-only `audit` can run alongside it. Once both pass, `review` reads the notes they published.
 
 ```json
 {
   "workspace": "/path/to/project",
+  "caller_mode": "full",
   "max_parallel": 2,
   "tasks": [
     {
@@ -90,8 +153,8 @@ Pass these arguments to `bridge_dispatch_group` after replacing the path with a 
         "max_repair_rounds": 2
       }
     },
-    {"key": "audit", "prompt": "Review the existing tests and publish gaps as cache/gaps."},
-    {"key": "review", "depends_on": ["build", "audit"], "prompt": "Compare cache/api with cache/gaps using shared_read."}
+    {"key": "audit", "mode": "readonly", "prompt": "Review the existing tests and publish gaps as cache/gaps."},
+    {"key": "review", "mode": "readonly", "depends_on": ["build", "audit"], "prompt": "Compare cache/api with cache/gaps using shared_read."}
   ]
 }
 ```
@@ -133,80 +196,6 @@ On `repair: true` the same worker fixes the problem, reruns checks and resubmits
 
 Update the [remote agent instructions](./docs/cloud-agent-prompt.md) so workers can handle group messages and repair requests. The optional `local_task.control` event prompts the existing worker to check for updates. Workers can also poll `get_task_control` without subscribing to that event.
 
-## Requirements
-
-- **Node.js `>= 22.22.1`** (Node.js 24 LTS recommended)
-- Optional: **`cloudflared`** (or any HTTPS reverse proxy / tunnel) if exposing `remotePort` (`18766`) to cloud-hosted agents
-
----
-
-## Quick Start
-
-### 1. Clone and test
-
-```bash
-git clone https://github.com/qinyin233/mcp-cloud-bridge.git
-cd mcp-cloud-bridge
-npm test
-```
-
-### 2. Initialize configuration & credentials
-
-Copy `config.example.json` to `config.json`. Set `publicBaseUrl`, `security.expectedPublicHost` and `allowedWorkspaceRoots`. Replace the webhook and egress examples in [Multi-Provider Configuration](#multi-provider-configuration) before generating keys.
-
-```bash
-cp config.example.json config.json
-# Edit config.json: set publicBaseUrl, security.expectedPublicHost, and allowedWorkspaceRoots
-npm run setup-auth
-```
-
-`npm run setup-auth` automatically:
-- Replaces placeholder provider secrets in `config.json` with 32-byte random hex keys;
-- Generates per-client Bearer tokens in `localTokens`;
-- Optionally injects `Authorization: Bearer <token>` into supported local MCP client configs pointing to `http://127.0.0.1:18765/local/mcp` (without printing credentials to stdout).
-
-### 3. Configure local MCP client
-
-Add `mcp-cloud-bridge` to your local MCP client using its entry in `config.json` under `localTokens`.
-
-```json
-{
-  "mcpServers": {
-    "mcp-cloud-bridge": {
-      "url": "http://127.0.0.1:18765/local/mcp",
-      "headers": {
-        "Authorization": "Bearer <YOUR_64_HEX_LOCAL_TOKEN>"
-      }
-    }
-  }
-}
-```
-
-### 4. Expose `remotePort` (`18766`) safely via Cloudflare Tunnel
-
-1. Copy [docs/cloudflare-tunnel.example.yml](./docs/cloudflare-tunnel.example.yml) to `cloudflared/config.yml` and fill in your tunnel UUID, domain, and exact provider path `^/<provider>/<secret>/mcp$` pointing to `http://127.0.0.1:18766`. **Never tunnel port `18765`.**
-2. Generate and review Cloudflare WAF rules restricting your domain to published provider egress CIDRs:
-
-```bash
-npm run waf
-# Inspect cloudflared/waf-rules.json, then optionally publish via API:
-# CLOUDFLARE_ZONE_ID=... CLOUDFLARE_API_TOKEN=... npm run waf -- --apply
-```
-
-3. Start the bridge and tunnel:
-
-- **Direct foreground run**: `npm start`
-- **Windows background helper**: `.\deploy\windows\start-local.ps1` (check with `status-local.ps1`, stop with `stop-local.ps1`)
-- **Linux / macOS background helper**: `./deploy/unix/start-local.sh` (check with `status-local.sh`, stop with `stop-local.sh`)
-
-### 5. Connect your remote cloud agent
-
-Register `https://<your-domain>/<provider>/<secret>/mcp` with a remote runtime that supports MCP Events and follow [docs/cloud-agent-prompt.md](./docs/cloud-agent-prompt.md). Automatic wake-up requires webhook subscriptions.
-
-You can also install the included vendor-neutral Agent Skill template ([skills/cloud-subagent-bridge/SKILL.md](./skills/cloud-subagent-bridge/SKILL.md)) into your local coding agent so it automatically picks least-privilege `mode` presets and uses `bridge_followup` / `bridge_cancel`.
-
----
-
 ## Multi-Provider Configuration
 
 Configure each provider under a slug matching `^[a-z0-9][a-z0-9_-]{0,31}$`. Both sample providers use reserved addresses. Replace each enabled provider's `allowedWebhookHosts` and the list matching its `egressKey` in `deploy/egress.json` with published values for your runtime. You can also set `egressCidrs` inline to override that list.
@@ -236,11 +225,7 @@ Configure each provider under a slug matching `^[a-z0-9][a-z0-9_-]{0,31}$`. Both
 }
 ```
 
-- **Fail-closed webhooks**: If `allowedWebhookHosts` is empty (`[]`), the bridge refuses all outbound event subscriptions/deliveries for that provider until you explicitly allow its official webhook hostname (or safe wildcard like `*.example.com`).
-- **Egress CIDR updates** require rebuilding and deploying the WAF rules and restarting the bridge.
-- **Secret rotation**: Run `npm run rotate-secret -- --provider <name>` to rotate a provider secret and sync `cloudflared/config.yml`.
-
----
+An empty `allowedWebhookHosts` blocks subscriptions and delivery. Each provider has its own route, secret, subscriptions and task scope. Rebuild and redeploy the WAF rules when CIDRs change, then restart the bridge. To rotate a secret, run `npm run rotate-secret -- --provider provider_a`. Check the synchronized tunnel route, restart both services, update the remote connector URL and subscribe again.
 
 ## MCP Tool Reference
 
@@ -248,7 +233,7 @@ Configure each provider under a slug matching `^[a-z0-9][a-z0-9_-]{0,31}$`. Both
 
 | Tool | Purpose |
 |---|---|
-| `bridge_dispatch` | Dispatch a task to a provider (`mode: readonly \| write \| full`, optional `workspace`, `write_subdir`, `attachments`, `model`, `reasoning_effort`, `session_id`) |
+| `bridge_dispatch` | Dispatch a task to a provider (`caller_mode`, optional `mode`, optional `workspace`, `write_subdir`, `attachments`, `model`, `reasoning_effort`, `session_id`) |
 | `bridge_dispatch_group`, `bridge_group_status`, `bridge_group_cancel` | Dispatch and manage a dependency graph for one provider |
 | `bridge_wait_any`, `bridge_wait_all` | Wait for one or all selected tasks to finish |
 | `bridge_shared_publish`, `bridge_shared_read`, `bridge_shared_list`, `bridge_send_message` | Share versioned notes or contact a group member |
@@ -262,33 +247,35 @@ Configure each provider under a slug matching `^[a-z0-9][a-z0-9_-]{0,31}$`. Both
 | `bridge_status` | Inspect task state, progress heartbeat, webhook deliveries, writes, and commands |
 | `bridge_result` | Long-poll (`wait_seconds` up to 60s) and fetch verbatim `raw_result` + write/command audit trail |
 | `bridge_list_tasks` | List recent tasks filtered by status/limit |
-| `bridge_subscriptions` | Inspect active MCP Event subscriptions, expiration (`refreshBefore`), and last delivery status |
+| `bridge_subscriptions` | Inspect active MCP Event subscriptions, expiration (`refresh_before`), and last delivery status |
 | `bridge_redeliver` | Retry an admitted, unclaimed task once the prior delivery has finished |
 | `bridge_audit_log` | Inspect workspace writes, executed commands, and blocked security events |
 
-Control operations accept an optional `idempotency_key` for retries. If a cached tool list lacks the acknowledgement field, read `task_control` and media via `get_local_task`. After processing, send a progress note starting with `ACK 8 ` followed by the status. Replace 8 with the returned `ack_through`.
+Control operations accept an optional `idempotency_key` for retries. If a cached tool list lacks the acknowledgement field, read `task_control` and media via `get_local_task` using the original `claim_id` or the issued `submit_token`. After processing, send a progress note starting with `ACK 8 ` followed by the status. Replace 8 with the returned `ack_through`.
 
-### Remote Agent Plane (`127.0.0.1:18766/<provider>/<secret>/mcp`)
+### Remote agent tools (`127.0.0.1:18766/<provider>/<secret>/mcp`)
 
-- **MCP Events (`2026-07-28`)**: `events/list`, `events/subscribe`, `events/unsubscribe` (`local_task.created`, `local_task.cancelled`, optional `local_task.control`)
-- **Task lifecycle**: `get_local_task`, `get_task_control`, `update_task_progress`, `submit_task_result`
-- **Group members** use `shared_publish`, `shared_read`, `shared_list` and `send_message` with the current task's credentials.
-- **Workspace read-only**: `workspace_list_files`, `workspace_read_file`, `workspace_read_files`, `workspace_tail`, `workspace_search`, `workspace_symbols`, `workspace_references`, `workspace_diagnostics`, `workspace_diff`, `workspace_read_media`
-- **Workspace write (opt-in `allow_write=true`)**: `workspace_write_file`, `workspace_edit_file`, `workspace_apply_patch`, `workspace_delete_file`, `workspace_write_media`
-- **Workspace exec (opt-in `allow_exec=true`)**: `workspace_run_command`, `workspace_exec_start`, `workspace_exec_list`, `workspace_exec_poll`, `workspace_exec_read`, `workspace_exec_input`, `workspace_exec_stop`
+| Access | Events and tools |
+|---|---|
+| MCP Events | `events/list`, `events/subscribe`, `events/unsubscribe` |
+| Task lifecycle | `get_local_task`, `get_task_control`, `update_task_progress`, `submit_task_result` |
+| Group membership | `shared_publish`, `shared_read`, `shared_list`, `send_message` |
+| Read | `workspace_list_files`, `workspace_read_file`, `workspace_read_files`, `workspace_tail`, `workspace_search`, `workspace_symbols`, `workspace_references`, `workspace_diagnostics`, `workspace_diff`, `workspace_read_media` |
+| Write | `workspace_write_file`, `workspace_edit_file`, `workspace_apply_patch`, `workspace_delete_file`, `workspace_write_media` |
+| Execute | `workspace_run_command`, `workspace_exec_start`, `workspace_exec_list`, `workspace_exec_poll`, `workspace_exec_read`, `workspace_exec_input`, `workspace_exec_stop` |
 
----
+## Task claims and maintenance
 
-## Security & Trust Model
+- Claim once per task. Pass a fresh private random `claim_id` (16–128 letters, digits, underscores or hyphens) to `get_local_task` and reuse it on transport retries. After success, the task's `submit_token` also authorizes a reread. Send duplicate notifications to the same worker. Legacy callers can omit the key on initial claim. If the response is lost without a key, cancel and dispatch again locally.
+- An admitted, unclaimed task expires 1800 seconds after delivery attempts finish. Inspect `claim_deadline`. Redelivery of an unclaimed task renews the deadline. Pausing suspends expiry and resuming renews it. The scheduler checks at intervals of up to 30 seconds and cancels overdue tasks to release capacity. Claimed or running tasks are exempt. Set `unclaimedTaskTimeoutSeconds` to 1–604800 or 0 to disable.
+- Edits require UTF-8. Deletion requires a current write receipt, so old records or externally modified files cannot justify deletion. Redispatch changed path attachments after reviewing the new contents. For long lines use the search hit's `byteOffset` as `start_byte`, then follow `nextStartLine` and `nextStartByte`.
+- Run `npm run history -- --days 90` to preview database usage and eligible counts. Back up first. Adding `--apply` deletes eligible history, audit events and stale subscriptions. Connected active or recent sessions, branches, groups and retained copies are protected. Purging is manual. Each in-memory IP table holds up to `security.maxTrackedIps` addresses (default 8192).
 
-See [SECURITY.md](./SECURITY.md) for the complete threat model and defense-in-depth breakdown.
+Use `attachments` on dispatch or followup to pass images, PDFs and audio. Default limits are 10 MiB per media file and 24 MiB per HTTP request body.
 
-Key rules to keep in mind:
-1. Never expose `localPort` (`18765`) outside `127.0.0.1`.
-2. Commands run as the bridge user. The `write_subdir` restriction applies to file tools and does not sandbox shell commands. Grant `allow_exec` only to trusted tasks and workspaces.
-3. If running a local TUN/Fake-IP proxy on Windows/macOS, bypass tunnel traffic (`cloudflared` / `argotunnel.com`) directly; DNS private-IP checks remain compatible with RFC 2544 Fake-IP ranges (`198.18.0.0/15`) while blocking RFC 1918, loopback, link-local metadata, and CGNAT addresses.
+## Security and troubleshooting
 
----
+Read [SECURITY.md](./SECURITY.md) for the threat model. Restrict the control port to trusted local clients. If you use a TUN or Fake-IP proxy, route `cloudflared` and `argotunnel.com` traffic directly. For an unexpected 404, check the hostname, provider egress and tunnel path without logging the secret.
 
 ## License
 

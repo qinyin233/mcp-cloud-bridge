@@ -1,6 +1,6 @@
 # Remote Cloud Agent Binding Prompt
 
-Use this prompt with a remote runtime that supports MCP Events. For v1.2.0, refresh the local and remote tool lists and update existing worker instructions. Check for `shared_publish`, `shared_read`, `shared_list` and `send_message` on the remote side.
+Use this prompt with a remote runtime that supports MCP Events and signed HTTPS callbacks. After upgrading, refresh both tool lists and update existing worker instructions. Check for `shared_publish`, `shared_read`, `shared_list` and `send_message` on the remote side.
 
 > Subscribe to `local_task.created` and `local_task.cancelled` on `mcp-cloud-bridge`. Also subscribe to `local_task.control` when supported. Leave `channel` empty unless routing to a specific channel.
 >

@@ -3,79 +3,142 @@
 [English](./README.md) | **简体中文**
 
 [![CI](https://github.com/qinyin233/mcp-cloud-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/qinyin233/mcp-cloud-bridge/actions/workflows/ci.yml)
-[![Node](https://img.shields.io/badge/node-%3E%3D22.22.1%20(Node%2024%20LTS)-brightgreen)](#运行要求)
-[![Dependencies](https://img.shields.io/badge/dependencies-0-blue)](#核心特性)
-[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
+[![最新版本](https://img.shields.io/github/v/release/qinyin233/mcp-cloud-bridge)](https://github.com/qinyin233/mcp-cloud-bridge/releases/latest)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.22.1-brightgreen)](#快速开始)
+[![License MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
 
-一个**零第三方依赖的双端口本地 MCP 桥接服务**，通过 **MCP Events（`2026-07-28`）** 将本地编程智能体连接到云端智能体。本地客户端可以派发任务、随时补充要求、检查改动并获取原样回传的结果。
+从本地 MCP 客户端向云端智能体派发任务，取回回复原文、文件改动和测试结果。桥接服务在本机运行，使用 Node.js 内置的 SQLite，无第三方 npm 依赖。
 
----
+[快速开始](#快速开始) · [升级指南](#升级到-v121) · [权限设置](#主代理如何授权) · [任务组](#任务组与自动验收) · [工具速查](#工具速查) · [安全说明](./SECURITY.md)
 
-## v1.2.1 升级与维护
+**[v1.2.1](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.2.1)** 支持主代理按自身权限授权，改进了任务领取重试、文件编辑和测试结果校验。从 v1.0.0 升级后，你还可以并行安排开发和审查，让原代理在验收失败时返工，再从隔离副本中选择要合并的文件。
 
-- 使用 Node.js 22.22.1 或更高版本。升级后刷新本地与云端工具清单。旧启动脚本只保存 PID，请先核对进程路径、启动时间、端口和配置文件，再停旧实例。新版脚本会拒绝操作未核实的存活实例。
-- 每次派发、续接和派发任务组时，本地主代理在顶层传入当前权限 `caller_mode`。无沙箱且完全访问时，带工作区的子任务默认获得 `full`，可读写并运行命令。只能在工作区写入时传 `write`，只读或无法确认时传 `readonly`。用户明确要求限制时用 `mode` 收窄。限制写入子目录时不会自动给命令权限。桥接器无法独立探测主代理沙箱，按本地声明和服务端限制执行。旧客户端可直接传等效的 `mode`。
-- `allowedWorkspaceRoots` 为空时只接受不带工作区的任务。每个本地令牌均有管理权限，只交给可信客户端。命令使用服务账户的系统权限。
-- 同一个任务只由一个工作者领取。首次调用 `get_local_task` 可附带新生成的私有随机 `claim_id`（16–128 位字母、数字、下划线或连字符）。网络重试沿用它，成功后可改用本任务的 `submit_token` 重读。重复通知交给原工作者。旧客户端首次可只传任务 ID，丢失响应且没有重试标识时须由本地端取消后重新派发。
-- 已获名额但尚未领取的任务，在投递尝试结束后默认可领取 1800 秒。通过 `claim_deadline` 查看截止时间。仅在未领取时用 `bridge_redeliver` 重新投递并续期。暂停时不回收，恢复时重新计时，检查间隔最多 30 秒。过期取消任务并释放名额，已领取和正在执行的任务不受影响。`unclaimedTaskTimeoutSeconds` 可设 1–604800 秒，设 0 关闭。
-- 文本编辑要求 UTF-8，任务创建的文件被其他操作改写后拒绝删除。旧历史没有文件版本凭据，不能据此删除。路径附件在派发后变更时，请确认新版再重新派发。长行用搜索结果的 `byteOffset` 配合 `start_byte` 定位，后续沿用 `nextStartLine` 与 `nextStartByte`。
-- `npm run history -- --days 90` 只预览数据库占用和可清理记录数。备份后显式追加 `--apply` 才会删除到期历史、旧审计事件和过期订阅。仍活跃或近期使用的关联会话、分支、任务组、未清理副本均保留。不会自动清理数据库。IP 限流表与认证失败表各自默认最多记录 8192 个地址，可调整 `security.maxTrackedIps`。
-
-## 为什么需要 `mcp-cloud-bridge`？
-
-常规远程 MCP 只能被动等你在云端聊天框里手动提问；`mcp-cloud-bridge` 补齐了**本地控制面**与**签名 Webhook 主动唤醒面**，让本地主 Agent 可以像调用原生子代理一样，按最小权限把复杂任务派发给一家或多家云端智能体，在受控的本地项目目录里读代码、改文件、建虚拟环境跑测试，并把结果原样回传。
+## 工作原理
 
 ```mermaid
 flowchart LR
-    Local["本地 MCP 客户端"]
-    subgraph LocalHost["本机回环边界 (仅绑定 127.0.0.1)"]
-        P1["端口 18765 (/local/mcp)\n按客户端独立 Bearer 鉴权\n严禁暴露或穿透"]
-        Core["mcp-cloud-bridge\nSQLite 状态 · 工作区工具 · 审计"]
-        P2["端口 18766 (/<provider>/<secret>/mcp)\n出口 IP 白名单 + 厂商独立密钥"]
-        CF["cloudflared / 反向代理"]
-    end
-    WAF["Cloudflare WAF\n按厂商出口 CIDR 边缘拦截"]
-    Cloud["支持 MCP Events 的云端智能体"]
-
-    Local <-->|"本机回环 HTTP + Bearer"| P1
-    P1 <--> Core
-    Core <--> P2
-    P2 <--> CF
-    CF <-->|"出站 HTTPS 隧道"| WAF
-    WAF <-->|"MCP 工具 + 签名 Webhook"| Cloud
+    Client["本地 MCP 客户端"] -->|"Bearer 认证 · 18765"| Bridge["本机桥接服务"]
+    Bridge -->|"带签名的 HTTPS 事件"| Cloud["云端智能体"]
+    Cloud -->|"通过 HTTPS 调用 MCP"| Edge["WAF"]
+    Edge -->|"隧道"| Proxy["cloudflared"]
+    Proxy -->|"提供方专属路径 · 18766"| Bridge
+    Bridge <--> State["SQLite 和工作区工具"]
 ```
 
----
+**先确认云端平台的能力。** 自动唤醒需要云端运行环境支持订阅 MCP Events（`2026-07-28`）并接收签名 HTTPS 回调。仅支持远程 MCP 工具调用的平台未必能自动唤醒。隧道由本机向外建立，远程 MCP 网址仍有公网入口。两个端口都应只监听回环地址，**绝不要转发本地控制端口 `18765`**。
 
-## 核心特性
+## 快速开始
 
-- **零第三方依赖**：纯 Node.js（`>= 22.22.1`，内置 `node:sqlite`、原生 `fetch`、`node:crypto`）。
-- **多提供方隔离**。通过 `providers.<name>` 分别配置路由、密钥、出口 IP 段与 Webhook 白名单，任务和订阅按提供方隔离。
-- **子任务权限**由主代理按本轮实际权限传递。支持 `readonly`、`write`、`full` 三档。
-- **两层会话续接**。默认先按已记录的 `subagent_name` 尝试复用原代理。原代理不可用时，新代理可以根据 SQLite 检查点接手。
-- **软熔断与双端取消（`bridge_cancel`）**：原子标记取消、立即断权、强杀本机运行中的子进程树，并推送签名 `local_task.cancelled` 事件通知云端中断。
-- **双向多模态传输**：派发/续接支持 `attachments` 直传图片、PDF、音频；云端也可按需调用 `workspace_read_media` / `workspace_write_media`（单媒体上限 10 MiB，HTTP 请求体上限 24 MiB）。
-- **纵深安全防护**：
-  - 双端口物理隔离 + 本地 `18765` 按客户端独立 Bearer 鉴权（拒绝浏览器 `Origin` 与代理头）
-  - Cloudflare WAF 规则生成器（`npm run waf`）+ 应用层按厂商出口 CIDR 校验 + 404 隐身 + 失败封禁
-  - 出站 Webhook 按厂商域名白名单（默认空数组失败关闭）、DNS 私网重绑定拦截、禁止 HTTP `3xx` 重定向跟随
-  - 终态任务永久清空 `submit_token`，不可重领或覆盖
-  - 路径穿越/符号链接逃逸/敏感文件/危险扩展名拦截 + 全量 SQLite 审计日志（`bridge_audit_log`）
-- **跨平台**：支持 Windows（自动优先 PowerShell 7 `pwsh.exe`，无 BOM UTF-8，回退 PowerShell 5.1）、Linux 与 macOS（`/bin/sh`）。
+### 1. 下载并测试
 
----
+使用 **Node.js 22.22.1 或更高版本**及 npm。完整测试还需要 Git，Windows 上另需 PowerShell 7（`pwsh`）。CI 在 Windows、Linux、macOS 上分别测试 Node.js 22.22.1 和 24。
 
-## v1.2.0 任务组与自动验收
+下载 [ZIP](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.1/mcp-cloud-bridge-1.2.1.zip) 或 [tar.gz](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.1/mcp-cloud-bridge-1.2.1.tar.gz)，计算文件摘要，与 [SHA256SUMS.txt](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.1/SHA256SUMS.txt) 中对应文件的值核对。
 
-更新服务后，重新连接本地客户端并刷新云端 MCP 工具列表。确认本地有 `bridge_dispatch_group`，云端有 `shared_publish`、`shared_read`、`shared_list` 和 `send_message`。已有创建和取消订阅可以继续使用。
+| 平台 | 计算 SHA-256 |
+|---|---|
+| Windows PowerShell | `Get-FileHash .\mcp-cloud-bridge-1.2.1.zip -Algorithm SHA256` |
+| Linux | `sha256sum mcp-cloud-bridge-1.2.1.tar.gz` |
+| macOS | `shasum -a 256 mcp-cloud-bridge-1.2.1.tar.gz` |
+
+解压后进入项目目录，直接运行 `npm test`，无需安装依赖或编译。也可以用 Git 获取同一版本。
+
+```sh
+git clone --branch v1.2.1 https://github.com/qinyin233/mcp-cloud-bridge.git
+cd mcp-cloud-bridge
+npm test
+```
+
+### 2. 配置提供方和本地客户端
+
+将 [config.example.json](./config.example.json) 复制为 `config.json`。示例地址只用于占位。保留密钥占位符，后续由脚本生成随机值。
+
+| 配置项 | 填写内容 |
+|---|---|
+| `publicBaseUrl` 和 `security.expectedPublicHost` | 专用 HTTPS 地址和对应的主机名，例如 `https://bridge.example.com` 和 `bridge.example.com`。 |
+| `providers.provider_a.egressCidrs` | 提供方公布的 MCP 请求出口 CIDR 数组。也可用 `egressKey` 引用 [deploy/egress.json](./deploy/egress.json) 中已核实的最新列表。 |
+| `providers.provider_a.allowedWebhookHosts` | 提供方实际使用的回调主机名列表。空列表会阻止事件投递。 |
+| `allowedWorkspaceRoots` | 首次测试保留 `[]`，仅允许无工作区任务。需要操作文件时再加入可信项目的绝对路径。 |
+
+**先在本地客户端注册**名为 `mcp-cloud-bridge` 的 HTTP 服务，再运行鉴权脚本。使用 `mcpServers` 的客户端可将下方条目合并到现有配置。此时请省略认证头。
+
+```json
+{
+  "mcpServers": {
+    "mcp-cloud-bridge": {
+      "url": "http://127.0.0.1:18765/local/mcp"
+    }
+  }
+}
+```
+
+```sh
+npm run setup-auth
+npm run check-auth
+```
+
+[鉴权脚本](./scripts/setup-auth.mjs) 会生成提供方密钥，为识别到的匹配条目写入独立的 Bearer 认证头，并收紧配置文件权限。已有认证头与目标值冲突时，脚本会拒绝覆盖。首次安装若未匹配任何客户端，请手动配置 `Authorization: Bearer <localTokens.default 的值>`。本地令牌具有管理权限，只能保存在本机。
+
+### 3. 只转发云端访问路径
+
+1. 创建命名的 Cloudflare Tunnel，为专用主机名配置隧道路由。将 `cloudflared` 安装到 `PATH` 或项目的 `bin/`。配置访问限制期间保持隧道关闭。
+2. 运行 `npm run waf` 生成预览，审阅 `cloudflared/waf-rules.json` 后将规则部署到对应区域。若通过 API 部署，设置 `CLOUDFLARE_ZONE_ID` 和仅授予对应区域 WAF 编辑权限的 `CLOUDFLARE_API_TOKEN`，再执行 `npm run waf -- --apply`。
+3. 将[隧道模板](./docs/cloudflare-tunnel.example.yml) 复制为 `cloudflared/config.yml`。填写隧道 UUID、凭据文件路径和主机名。用每个已启用提供方的密钥配置精确路径，转发到 `http://127.0.0.1:18766`，保留最后的 404 规则。完整的远程 URL 包含密钥，请妥善保管。
+4. 按系统选择一条命令启动桥接和隧道。下表假设隧道名为 `mcp-cloud-bridge`。
+
+| 平台 | 同时启动两个服务 |
+|---|---|
+| Windows | `pwsh -File ./deploy/windows/start-local.ps1 -TunnelName mcp-cloud-bridge` |
+| Linux 或 macOS | `TUNNEL_NAME=mcp-cloud-bridge sh deploy/unix/start-local.sh` |
+
+`npm start` 只启动桥接服务。自行部署可信反向代理时，代理需要通过回环地址连接、保留配置中的主机名，并用已核实的客户端 IP 覆盖 `CF-Connecting-IP`。仅传递 `X-Forwarded-For` 会被拒绝。
+
+### 4. 派发第一个任务
+
+1. 将 `https://bridge.example.com/provider_a/<secret>/mcp` 换成自己的主机名和提供方密钥，添加到云端运行环境。按照[云端代理指令](./docs/cloud-agent-prompt.md)订阅 `local_task.created` 和 `local_task.cancelled`。可选订阅 `local_task.control`。
+2. 重新连接本地客户端，调用 `bridge_subscriptions`，确认目标提供方的任务创建订阅有效。
+3. 用下面的参数调用 `bridge_dispatch`。示例假设主代理为只读权限，不附带工作区。
+
+```json
+{
+  "caller_mode": "readonly",
+  "prompt": "只回复 BRIDGE_OK。"
+}
+```
+
+将返回的 `task_id` 和 `wait_seconds: 60` 传给 `bridge_result`。若仍在等待，可继续查询。成功时应看到 `status: completed`、`policy_ok: true`，且 `raw_result` 包含 `BRIDGE_OK`。本例没有设置验收条件，所以 `verification_ok` 为 `null`。投递失败时先用 `bridge_status` 查看原因，确认订阅有效后再用 `bridge_redeliver` 重投。
+
+## 升级到 v1.2.1
+
+1. 先完成正在执行的任务。停止旧实例前核对可执行文件、入口脚本、启动时间和端口。新版脚本需要实例记录才能停止存活进程。停服后备份 `config.json`、`data/`、自定义出口列表、证书和隧道配置。
+2. 解压到新目录，迁移原配置和数据。使用外置数据库或保留了工作区副本时，一并确认其路径。对照[配置示例](./config.example.json)检查设置。保留原有提供方名称和密钥，以便继续匹配原路由和订阅。新示例中的名称仅用作占位。空的 `allowedWorkspaceRoots` 仅允许无工作区任务。
+3. 运行 `npm run check-auth`，如有待处理项，审阅后再用 `npm run setup-auth` 应用。按原方式重启，刷新两端 MCP 工具列表，更新[主代理指令](./skills/cloud-subagent-bridge/SKILL.md)和[云端代理指令](./docs/cloud-agent-prompt.md)。
+4. 确认本地有 `bridge_dispatch_group`，云端有 `shared_publish`、`shared_read`、`shared_list` 和 `send_message`。派发前检查订阅状态。原有创建和取消订阅在有效期内可以继续使用。
+
+## 主代理如何授权
+
+本地主代理每次调用 `bridge_dispatch`、`bridge_followup` 和 `bridge_dispatch_group` 时，都在顶层传入反映**当前实际权限**的 `caller_mode`。桥接服务会同时检查主代理声明和服务端配置，无法独立探测主代理的沙箱状态。
+
+| 主代理的当前权限 | `caller_mode` | 子代理在获准工作区内的默认能力 |
+|---|---|---|
+| 只读或无法确认 | `readonly` | 读取文件 |
+| 仅能在工作区内写入 | `write` | 读取和编辑文件 |
+| 无沙箱且完全访问 | `full` | 按服务端配置读写文件并运行命令 |
+
+用户明确要求限制权限时，用单任务或组内成员的 `mode` 收窄。指定 `write_subdir` 后不会自动授予命令权限。未传 `caller_mode` 且未显式授权时，新任务默认只读，续接任务沿用上次权限。旧客户端可以直接传入等效的 `mode`。
+
+**命令以桥接服务账户的系统权限运行。** 工作树或快照能将编辑内容与原目录分开，无法把进程限制在副本内。只向可信代理和可信工作区开放命令执行权限。
+
+## 任务组与自动验收
 
 ### 派发并跟踪任务组
 
-下面是 `bridge_dispatch_group` 的参数示例。将路径换成允许访问的可信项目根目录。`build` 与 `audit` 可以并行，`review` 等两者都通过后读取共享记录。
+下面的 `bridge_dispatch_group` 示例假设主代理有完全访问权限，项目为已获准的 Python 工作区。请替换项目路径和测试命令。只有 `build` 能执行命令，只读的 `audit` 可以同时审查现有测试。两者都通过后，`review` 再读取它们发布的记录。
 
 ```json
 {
   "workspace": "/path/to/project",
+  "caller_mode": "full",
   "max_parallel": 2,
   "tasks": [
     {
@@ -90,8 +153,8 @@ flowchart LR
         "max_repair_rounds": 2
       }
     },
-    {"key": "audit", "prompt": "审查现有测试，用 shared_publish 把覆盖缺口发布到 cache/gaps。"},
-    {"key": "review", "depends_on": ["build", "audit"], "prompt": "用 shared_read 读取 cache/api 和 cache/gaps，审查接口的边界情况。"}
+    {"key": "audit", "mode": "readonly", "prompt": "审查现有测试，用 shared_publish 把覆盖缺口发布到 cache/gaps。"},
+    {"key": "review", "mode": "readonly", "depends_on": ["build", "audit"], "prompt": "用 shared_read 读取 cache/api 和 cache/gaps，审查接口的边界情况。"}
   ]
 }
 ```
@@ -133,90 +196,44 @@ flowchart LR
 
 更新[云端代理指令](./docs/cloud-agent-prompt.md)，让代理处理组内消息和返工要求。可选的 `local_task.control` 事件会提醒现有代理读取新指令。未订阅该事件时，代理仍可轮询 `get_task_control`。
 
-控制操作可传 `idempotency_key` 对重试去重。旧工具列表缺少回执字段时，用 `get_local_task` 携带 `submit_token` 检查 `task_control` 和附件，处理完后发送进度消息。将 `note` 写成 `ACK 8 已理解`，其中 8 替换为本轮已处理的 `ack_through`。
+控制操作可传 `idempotency_key` 对重试去重。旧工具列表缺少回执字段时，用 `get_local_task` 携带 `submit_token` 或原 `claim_id` 检查 `task_control` 和附件，处理完后发送进度消息。将 `note` 写成 `ACK 8 已理解`，其中 8 替换为本轮已处理的 `ack_through`。
 
 查询进度时，把 `bridge_progress` 返回的 `next_id` 作为下次的 `after_id`，单次最长等待 30 秒。工作区暂停期间仍可查看和停止后台作业。
 
-## 运行要求
+## 多提供方配置
 
-- **Node.js `>= 22.22.1`**（推荐 Node.js 24 LTS）
-- 可选：**`cloudflared`**（或任意 HTTPS 反向代理/隧道）用于将 `remotePort`（`18766`）暴露给云端智能体
+每个提供方使用独立路径、密钥、订阅和任务范围。名称须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`。在 [config.example.json](./config.example.json) 中，`provider_a` 默认启用，`provider_b` 默认关闭。
 
----
+1. 启用新提供方时，填写其 `allowedWebhookHosts` 和 `egressKey`，也可以用 `egressCidrs` 覆盖对应出口列表。保留一个已启用的 `defaultProvider`。派发时用 `provider` 切换。
+2. 运行 `npm run setup-auth` 生成缺少的密钥，给新提供方添加独立的隧道路径。提供方或出口网段有变化时，重新生成、部署 WAF 规则并重启服务。
+3. 轮换密钥时执行 `npm run rotate-secret -- --provider provider_a`，核对同步后的隧道路由，重启桥接和隧道，更新云端连接地址并重新订阅。
 
-## 快速开始
+## 工具速查
 
-### 1. 克隆并运行测试
+| 操作 | 本地控制工具 |
+|---|---|
+| 派发、续接、取消 | `bridge_dispatch`、`bridge_followup`、`bridge_cancel` |
+| 查订阅、查看任务、重投 | `bridge_subscriptions`、`bridge_list_tasks`、`bridge_status`、`bridge_redeliver` |
+| 指导、补充材料、跟踪进度 | `bridge_steer`、`bridge_message`、`bridge_progress`、`bridge_pause`、`bridge_resume` |
+| 管理任务组及等待结果 | `bridge_dispatch_group`、`bridge_group_status`、`bridge_group_cancel`、`bridge_wait_any`、`bridge_wait_all` |
+| 组内协作 | `bridge_shared_publish`、`bridge_shared_read`、`bridge_shared_list`、`bridge_send_message` |
+| 查看结果及审计 | `bridge_result`、`bridge_acceptance_attempts`、`bridge_audit_log` |
+| 审阅、合并、清理副本 | `bridge_workspace_diff`、`bridge_workspace_merge`、`bridge_workspace_cleanup` |
 
-```bash
-git clone https://github.com/qinyin233/mcp-cloud-bridge.git
-cd mcp-cloud-bridge
-npm test
-```
+云端代理用 `get_local_task` 领取任务，运行中用 `get_task_control` 读取指令、用 `update_task_progress` 上报进度，最后用 `submit_task_result` 交卷。文件和命令工具按本次授权使用。参见[完整工具列表](./README.md#mcp-tool-reference)。
 
-### 2. 初始化配置与随机凭据
+## 任务领取和维护
 
-示例中的 `provider_a` 和 `provider_b` 仅用于演示。请替换 `allowedWebhookHosts` 与 `deploy/egress.json` 中对应 `egressKey` 的示例网段，或直接在提供方配置中填写 `egressCidrs`。
+- 同一个任务只由一个工作者领取。首次调用 `get_local_task` 可附带新生成的私有随机 `claim_id`（16–128 位字母、数字、下划线或连字符）。网络重试沿用它，成功后可改用本任务的 `submit_token` 重读。重复通知交给原工作者。旧客户端首次可只传任务 ID，丢失响应且没有重试标识时须由本地端取消后重新派发。
+- 已获名额但尚未领取的任务，在投递尝试结束后默认可领取 1800 秒。通过 `claim_deadline` 查看截止时间。仅在未领取时用 `bridge_redeliver` 重新投递并续期。暂停时不回收，恢复时重新计时，检查间隔最多 30 秒。过期取消任务并释放名额，已领取和正在执行的任务不受影响。`unclaimedTaskTimeoutSeconds` 可设 1–604800 秒，设 0 关闭。
+- 文本编辑要求 UTF-8，任务创建的文件被其他操作改写后拒绝删除。旧历史没有文件版本凭据，不能据此删除。路径附件在派发后变更时，请确认新版再重新派发。长行用搜索结果的 `byteOffset` 配合 `start_byte` 定位，后续沿用 `nextStartLine` 与 `nextStartByte`。
+- `npm run history -- --days 90` 只预览数据库占用和可清理记录数。备份后显式追加 `--apply` 才会删除到期历史、旧审计事件和过期订阅。仍活跃或近期使用的关联会话、分支、任务组、未清理副本均保留。不会自动清理数据库。IP 限流表与认证失败表各自默认最多记录 8192 个地址，可调整 `security.maxTrackedIps`。
 
-```bash
-cp config.example.json config.json
-# 编辑 config.json，填写专用域名、允许的工作区、实际出口网段和回调主机。
-npm run setup-auth
-```
+可以在派发或续接时通过 `attachments` 传递图片、PDF 和音频。默认单个媒体文件上限为 10 MiB，HTTP 请求体上限为 24 MiB。
 
-`npm run setup-auth` 会自动为所有已配置提供方生成 32 字节随机密钥、为本地客户端生成独立 Bearer 令牌，并可自动写入指向 `http://127.0.0.1:18765/local/mcp` 的本地 MCP 客户端配置（不在终端打印明文密钥）。
+## 安全与故障排查
 
-### 3. 配置本地 MCP 客户端
-
-将以下配置加入你的本地 AI 客户端（令牌取自 `config.json` 的 `localTokens`）：
-
-```json
-{
-  "mcpServers": {
-    "mcp-cloud-bridge": {
-      "url": "http://127.0.0.1:18765/local/mcp",
-      "headers": {
-        "Authorization": "Bearer <你的64位十六进制本地令牌>"
-      }
-    }
-  }
-}
-```
-
-### 4. 通过 Cloudflare Tunnel 安全暴露 `18766` 端口
-
-1. 复制 [docs/cloudflare-tunnel.example.yml](./docs/cloudflare-tunnel.example.yml) 为 `cloudflared/config.yml`，填写隧道 UUID、专用域名与精确路径 `^/<provider>/<secret>/mcp$` 转发到 `http://127.0.0.1:18766`（**严禁转发 `18765`**）。
-2. 生成并发布 Cloudflare WAF 边缘白名单规则：
-
-```bash
-npm run waf
-# 审阅 cloudflared/waf-rules.json 后，可按需通过 API 发布：
-# CLOUDFLARE_ZONE_ID=... CLOUDFLARE_API_TOKEN=... npm run waf -- --apply
-```
-
-3. 启动服务：
-
-- **前台直接运行**：`npm start`
-- **Windows 后台启停**：`.\deploy\windows\start-local.ps1` / `status-local.ps1` / `stop-local.ps1`
-- **Linux / macOS 后台启停**：`./deploy/unix/start-local.sh` / `status-local.sh` / `stop-local.sh`
-
-### 5. 绑定云端智能体
-
-在支持 MCP Events 的云端平台添加 `https://bridge.example.com/provider_a/<secret>/mcp` 形式的远程 MCP 地址，替换域名、提供方和密钥，再按 [docs/cloud-agent-prompt.md](./docs/cloud-agent-prompt.md) 订阅事件。自动唤醒需要云端支持 Webhook 订阅。
-
-也可以将仓库自带的通用 Agent Skill 模板 [skills/cloud-subagent-bridge/SKILL.md](./skills/cloud-subagent-bridge/SKILL.md) 装入本地编程智能体，让它自动遵循最小权限分级与两层续接规范。
-
----
-
-## 安全边界说明
-
-完整威胁模型与纵深防护清单见 [SECURITY.md](./SECURITY.md)。日常使用请牢记：
-
-1. **只暴露 `18766`**，绝不将 `18765` 暴露出本机回环；
-2. 命令以桥接服务的本机账户权限运行。`write_subdir` 限制文件工具的写入范围，无法隔离 Shell 命令。仅为可信任务和工作区授予 `allow_exec`。
-3. 如本机使用 TUN/Fake-IP 代理工具，请把隧道流量（`cloudflared` / `argotunnel.com`）设为直连；出站 Webhook DNS 校验兼容 `198.18.0.0/15` Fake-IP 段，同时严格拦截回环、内网、云元数据与 CGNAT 地址。
-
----
+请阅读 [SECURITY.md](./SECURITY.md)。本地控制端口只供可信客户端使用。若系统启用了 TUN 或 Fake-IP 代理，请将 `cloudflared` 和 `argotunnel.com` 的流量设为直连。出现 404 时，先核对主机名、提供方出口和隧道路径，排查时避免在日志里记录密钥。
 
 ## 开源协议
 
