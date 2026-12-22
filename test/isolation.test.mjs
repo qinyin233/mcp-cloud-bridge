@@ -173,7 +173,10 @@ test('Git worktree mirrors live edits without checking out excluded files or cha
   f.write(f.root, 'file.txt', 'dirty');
   f.write(f.root, 'new.txt', 'untracked');
   fs.unlinkSync(path.join(f.root, 'removed.txt'));
-  const a = f.isolate();
+  // Git for Windows can return the long, on-disk spelling of a temp directory.
+  const alias = path.join(path.dirname(f.root), 'PROJECT');
+  const workspace = process.platform === 'win32' && fs.existsSync(alias) ? alias : f.root;
+  const a = f.isolate('auto', { workspace });
   assert.equal(a.copy.mode, 'git');
   assert.equal(git(a.workspace, 'rev-parse', 'HEAD'), head);
   assert.equal(f.read(a.workspace, 'file.txt'), 'dirty');

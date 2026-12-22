@@ -169,7 +169,8 @@ function gitAvailable(source, mode) {
   if (meta && !meta.isSymbolicLink()) {
     try {
       if (
-        fs.realpathSync(git(source, 'rev-parse', '--show-toplevel')) === source &&
+        // Git and Node can spell the same Windows directory differently.
+        identity(fs.realpathSync(git(source, 'rev-parse', '--show-toplevel'))) === identity(source) &&
         git(source, 'rev-parse', '--verify', 'HEAD^{commit}')
       )
         return true;
