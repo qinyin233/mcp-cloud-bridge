@@ -1,28 +1,25 @@
 #!/usr/bin/env sh
 set -eu
-
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 PROJECT_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
 DATA_DIR="$PROJECT_ROOT/data"
+. "$SCRIPT_DIR/instance.sh"
 
-stop_pid() {
-  NAME="$1"
-  PID_FILE="$DATA_DIR/$NAME.pid"
-  if [ -f "$PID_FILE" ]; then
-    PID="$(cat "$PID_FILE")"
-    if kill -0 "$PID" 2>/dev/null; then
-      kill "$PID" 2>/dev/null || true
-      sleep 1
-      kill -9 "$PID" 2>/dev/null || true
-      echo "Stopped $NAME (PID $PID)"
-    else
-      echo "Removed stale $NAME pid file (PID $PID)"
-    fi
-    rm -f "$PID_FILE"
-  else
-    echo "$NAME is not running."
+for name in cloudflared bridge; do
+  require_identity "$name"
+  if [ "$STATE" = stopped ]; then
+    echo "$name is not running."
+    continue
   fi
-}
-
-stop_pid cloudflared
-stop_pid bridge
+  child=$PID
+  signature=$(cat "$DATA_DIR/$name.instance")
+  kill "$child"
+  sleep 1
+  if [ "$(instance_signature "$name" "$child" || true)" = "$signature" ]; then
+    kill -9 "$child"
+  fi
+  if [ "$(cat "$DATA_DIR/$name.pid")" = "$child" ] && [ "$(cat "$DATA_DIR/$name.instance")" = "$signature" ]; then
+    rm -f "$DATA_DIR/$name.pid" "$DATA_DIR/$name.instance"
+  fi
+  echo "Stopped $name (PID $child)"
+done

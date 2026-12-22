@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { applySettings, pendingSettings, readSettings } from './settings.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,11 +21,11 @@ if (!fs.existsSync(configPath)) {
     process.exit(1);
   }
   const template = fs.readFileSync(examplePath, 'utf8');
-  fs.writeFileSync(configPath, template, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(configPath, template, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   console.log(`Initialized ${configPath} from config.example.json.`);
 }
 
-const original = fs.readFileSync(configPath, 'utf8');
+const original = readSettings(configPath);
 const config = JSON.parse(original);
 const freshKey = () => crypto.randomBytes(32).toString('hex');
 const url = 'http://127.0.0.1:' + (config.localPort || 18765) + '/local/mcp';
@@ -64,18 +65,51 @@ function injectJson(text, name, bearer) {
   return after;
 }
 
+// Only edit an unambiguous single-line TOML URL assignment in our own server table.
 function injectToml(text, name, field, bearer) {
-  const blocks = [...text.matchAll(/^\[mcp_servers\.mcp-cloud-bridge\][^\n]*\n(?:^(?!\[)[^\n]*\n?)*/gm)];
-  if (blocks.length !== 1) throw new Error(name + ': ambiguous server table');
-  const block = blocks[0][0];
-  if (!block.includes('"' + url + '"')) throw new Error(name + ': unexpected URL');
+  const server = 'mcp_servers.mcp-cloud-bridge';
+  const lines = text.split('\n');
   const header = field + ' = { Authorization = "' + bearer + '" }';
-  if (block.includes(header)) return text;
-  if (/^(?:http_headers|headers|bearer_token_env_var|env_http_headers)\s*=/m.test(block)) {
-    throw new Error(name + ': existing headers, refusing to overwrite');
+  function inspect(rows) {
+    let seen = false, inside = false, anchor = -1, hasHeader = false;
+    for (const [i, raw] of rows.entries()) {
+      const line = raw.trim();
+      if (!line || line.startsWith('#')) continue;
+      if (/"""|'''/.test(line)) throw Error(name + ': cannot safely edit multiline TOML');
+      if (line.startsWith('[')) {
+        const table = /^\[\s*([^\]]+?)\s*\]\s*(?:#.*)?$/.exec(line);
+        const key = table?.[1].replace(/\s+/g, '').replace(/['"]/g, '');
+        inside = key === server;
+        if (inside && seen) throw Error(name + ': ambiguous server table');
+        if (key?.startsWith(server + '.') && /^(?:http_headers|headers|env_http_headers)$/.test(key.slice(server.length+1)))
+          throw Error(name + ': existing header table');
+        if (inside) seen = true;
+        continue;
+      }
+      if (!inside) continue;
+      const assignment = /^(["']?)([\w-]+)\1\s*=\s*(.*)$/.exec(line);
+      if (!assignment) throw Error(name + ': ambiguous server setting');
+      const [, , key, value] = assignment;
+      if (key === 'url') {
+        const endpoint = /^(["'])([^"']+)\1\s*(?:#.*)?$/.exec(value);
+        if (anchor !== -1 || endpoint?.[2] !== url) throw Error(name + ': unexpected or duplicate URL');
+        anchor = i;
+      }
+      if (['http_headers','headers','bearer_token_env_var','env_http_headers'].includes(key)) {
+        if (hasHeader || line !== header) throw Error(name + ': existing headers, refusing to overwrite');
+        hasHeader = true;
+      }
+    }
+    if (anchor === -1) throw Error(name + ': no active URL in server table');
+    return { anchor, hasHeader };
   }
-  const newline = text.includes('\r\n') ? '\r\n' : '\n';
-  return text.replace(block, block.replace(/^(url\s*=[^\r\n]*)/m, '$1' + newline + header));
+  const { anchor, hasHeader } = inspect(lines);
+  if (hasHeader) return text;
+  const end = text.includes('\r\n') ? '\r' : '';
+  if (anchor === lines.length - 1) lines[anchor] += end;
+  lines.splice(anchor + 1, 0, header + (anchor === lines.length - 1 ? '' : end));
+  if (!inspect(lines).hasHeader) throw Error(name + ': settings mismatch');
+  return lines.join('\n');
 }
 
 for (const [name, relative, field] of clients) {
@@ -88,7 +122,7 @@ for (const [name, relative, field] of clients) {
   const bearer = 'Bearer ' + config.localTokens[name];
   const after = field ? injectToml(before, name, field, bearer) : injectJson(before, name, bearer);
   if (!after.includes(bearer)) throw new Error(name + ': no matching entry');
-  if (after !== before) changes.push({ file, before, after });
+  changes.push({ file, before, after });
   console.log(name + (before === after ? ' OK' : ' pending'));
 }
 
@@ -98,28 +132,15 @@ if (!Object.keys(config.localTokens).length) {
 
 checkIdentities(loadConfig({ ...config, configPath }));
 
-if (!isDeepStrictEqual(config, JSON.parse(original))) {
-  changes.unshift({ file: configPath, before: original, after: JSON.stringify(config, null, 2) + '\n' });
-}
-
+changes.unshift({
+  file: configPath, before: original,
+  after: isDeepStrictEqual(config, JSON.parse(original)) ? original : JSON.stringify(config, null, 2) + '\n',
+});
 if (install && !verify) {
-  const written = [];
-  try {
-    for (const change of changes) {
-      const { file, before, after } = change;
-      if (fs.readFileSync(file, 'utf8') !== before) throw new Error('Settings changed during setup');
-      fs.writeFileSync(file, after, 'utf8');
-      written.push(change);
-      if (fs.readFileSync(file, 'utf8') !== after) throw new Error('Write verification failed');
-    }
-  } catch (err) {
-    for (const { file, before, after } of written.reverse()) {
-      if (fs.readFileSync(file, 'utf8') === after) fs.writeFileSync(file, before);
-    }
-    throw err;
-  }
-  console.log('Updated ' + written.length + ' settings file(s). No credentials printed.');
+  const updated = applySettings(changes);
+  console.log('Updated ' + updated + ' settings file(s). No credentials printed.');
 } else {
-  console.log('Pending updates: ' + changes.length);
-  if (verify && changes.length) process.exitCode = 1;
+  const pending = pendingSettings(changes);
+  console.log('Pending updates including permissions: ' + pending.length);
+  if (verify && pending.length) process.exitCode = 1;
 }

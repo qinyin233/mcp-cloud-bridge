@@ -1,4 +1,5 @@
 import { scanText, utf8Prefix } from './text-scan.mjs';
+import { currentStamp, fileStamp, loadVersion, writeReceipt } from './workspace-version.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,6 +21,10 @@ const DEFAULT_IGNORED_DIRS = new Set([
   'coverage',
   '.cache',
 ]);
+
+export function isIgnoredDirectory(name) {
+  return DEFAULT_IGNORED_DIRS.has(name);
+}
 
 const BLOCKED_WRITE_DIRS = new Set([
   '.git',
@@ -191,7 +196,8 @@ export function validateWorkspaceRoot(workspacePath, config) {
   }
 
   const allowList = Array.isArray(config?.allowedWorkspaceRoots) ? config.allowedWorkspaceRoots : [];
-  if (allowList.length > 0) {
+  if (allowList.length === 0) throw new Error('No workspace access. Configure allowedWorkspaceRoots.');
+  {
     const allowed = allowList.some((entry) => {
       try {
         const realAllowed = fs.realpathSync(path.resolve(entry));
@@ -302,14 +308,6 @@ function toPosixRelative(root, target) {
   return rel === '' ? '.' : rel.split(path.sep).join('/');
 }
 
-function looksBinary(buffer) {
-  const checkLen = Math.min(buffer.length, 8192);
-  for (let i = 0; i < checkLen; i += 1) {
-    if (buffer[i] === 0) return true;
-  }
-  return false;
-}
-
 function globToRegExp(glob) {
   const escaped = glob
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
@@ -402,7 +400,13 @@ export function resolveSafeWriteTarget(workspaceRoot, relPath, { writeSubdir = n
   };
 }
 
-export function atomicWriteBuffer(targetPath, realRoot, buf, mode = null) {
+export function atomicWriteBuffer(targetPath, realRoot, buf, mode = null, expectedStamp) {
+  const original = fs.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
+  const before = fileStamp(original);
+  if (original && !original.isFile()) throw new Error('Expected an ordinary file.');
+  if (expectedStamp !== undefined && expectedStamp !== before)
+    throw new Error('Version conflict: file changed before writing.');
+  const permissions = mode ?? (original ? Number(original.mode & 0o777n) : 0o600);
   const parentDir = path.dirname(targetPath);
   fs.mkdirSync(parentDir, { recursive: true });
 
@@ -413,8 +417,9 @@ export function atomicWriteBuffer(targetPath, realRoot, buf, mode = null) {
 
   const tmpPath = path.join(realParent, `.mcpbridge.tmp.${crypto.randomBytes(8).toString('hex')}`);
   try {
-    fs.writeFileSync(tmpPath, buf, { flag: 'wx' });
-    if (mode !== null && process.platform !== 'win32') fs.chmodSync(tmpPath, mode & 0o777);
+    fs.writeFileSync(tmpPath, buf, { flag: 'wx', mode: 0o600 });
+    if (process.platform !== 'win32') fs.chmodSync(tmpPath, permissions & 0o777);
+    if (currentStamp(targetPath) !== before) throw new Error('Version conflict: file changed during write.');
     fs.renameSync(tmpPath, targetPath);
   } catch (err) {
     try {
@@ -425,12 +430,9 @@ export function atomicWriteBuffer(targetPath, realRoot, buf, mode = null) {
     throw err;
   }
 
+  const after = currentStamp(targetPath);
   const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-  return { bytes: buf.length, sha256 };
-}
-
-function atomicWriteUtf8(targetPath, realRoot, content) {
-  return atomicWriteBuffer(targetPath, realRoot, Buffer.from(content, 'utf8'));
+  return { bytes: buf.length, sha256, [writeReceipt]: { before, after } };
 }
 
 export function workspaceWriteFile(
@@ -468,13 +470,11 @@ export function workspaceWriteFile(
     );
   }
 
-  const { bytes, sha256 } = atomicWriteUtf8(resolved.targetPath, resolved.realRoot, content);
   return {
     path: resolved.relPosix,
     created: !resolved.existed,
     overwritten: resolved.existed,
-    bytes,
-    sha256,
+    ...atomicWriteBuffer(resolved.targetPath, resolved.realRoot, Buffer.from(content), null, resolved.existed ? undefined : null),
   };
 }
 
@@ -483,11 +483,11 @@ export function workspaceEditFile(
   { relPath, oldText, newText, replaceAll = false, writeSubdir = null, currentWriteCount = 0, currentTotalBytes = 0 } = {},
   config = {}
 ) {
-  if (typeof oldText !== 'string' || oldText.length === 0) {
-    throw new Error('old_text must be a non-empty string.');
+  if (typeof oldText !== 'string' || oldText.length === 0 || !oldText.isWellFormed()) {
+    throw new Error('old_text must be a non-empty UTF-8 string.');
   }
-  if (typeof newText !== 'string') {
-    throw new Error('new_text must be a string.');
+  if (typeof newText !== 'string' || !newText.isWellFormed()) {
+    throw new Error('new_text must be a UTF-8 string.');
   }
   if (newText.includes('\u0000')) {
     throw new Error('Refusing to write binary content containing NUL bytes.');
@@ -507,13 +507,11 @@ export function workspaceEditFile(
     throw new Error(`File does not exist: ${resolved.relPosix}`);
   }
 
-  const existingBuf = fs.readFileSync(resolved.targetPath);
-  if (looksBinary(existingBuf)) {
-    throw new Error(`Refusing to edit binary file: ${resolved.relPosix}`);
-  }
-
-  const existingText = existingBuf.toString('utf8');
-  const occurrences = existingText.split(oldText).length - 1;
+  const before = loadVersion(resolved, null, maxFileBytes);
+  const existingText = before.data.toString('utf8');
+  let occurrences = 0;
+  for (let i = existingText.indexOf(oldText); i !== -1; i = existingText.indexOf(oldText, i + oldText.length))
+    occurrences++;
   if (occurrences === 0) {
     throw new Error(`old_text not found in ${resolved.relPosix}.`);
   }
@@ -523,11 +521,7 @@ export function workspaceEditFile(
     );
   }
 
-  const updatedText = replaceAll
-    ? existingText.split(oldText).join(newText)
-    : existingText.replace(oldText, () => newText);
-
-  const byteLen = Buffer.byteLength(updatedText, 'utf8');
+  const byteLen = before.data.length + occurrences * (Buffer.byteLength(newText) - Buffer.byteLength(oldText));
   if (byteLen > maxFileBytes) {
     throw new Error(`Edit rejected: resulting file size (${byteLen} bytes) exceeds limit (${maxFileBytes} bytes).`);
   }
@@ -535,29 +529,31 @@ export function workspaceEditFile(
     throw new Error(`Edit rejected: task cumulative write volume exceeds limit (${maxTotalBytes} bytes).`);
   }
 
-  const { bytes, sha256 } = atomicWriteUtf8(resolved.targetPath, resolved.realRoot, updatedText);
+  const updatedText = existingText.replaceAll(oldText, () => newText);
   return {
     path: resolved.relPosix,
-    replacements: replaceAll ? occurrences : 1,
-    bytes,
-    sha256,
+    replacements: occurrences,
+    ...atomicWriteBuffer(resolved.targetPath, resolved.realRoot, Buffer.from(updatedText), before.mode, before.stamp),
   };
 }
 
 export function workspaceDeleteFile(
   workspaceRoot,
-  { relPath, writeSubdir = null, createdPathsInTask = new Set() } = {},
+  { relPath, writeSubdir = null, lookupOwner } = {},
   config = {}
 ) {
   const resolved = resolveSafeWriteTarget(workspaceRoot, relPath, { writeSubdir }, config);
   if (!resolved.existed) {
     throw new Error(`File does not exist: ${resolved.relPosix}`);
   }
-  if (!createdPathsInTask.has(resolved.relPosix)) {
-    throw new Error(
-      `Delete denied: "${resolved.relPosix}" was not created by this task. Pre-existing user files cannot be deleted remotely.`
-    );
-  }
+  const owned = lookupOwner?.(resolved.relPosix);
+  if (!owned?.owned_version || !owned.sha256)
+    throw new Error('Delete denied: current file version is not owned by this task.');
+  if (currentStamp(resolved.targetPath) !== owned.owned_version)
+    throw new Error('Delete denied: file changed since this task wrote it.');
+  const current = loadVersion(resolved, owned.sha256, owned.bytes, false);
+  if (current.stamp !== owned.owned_version || currentStamp(resolved.targetPath) !== owned.owned_version)
+    throw new Error('Delete denied: file changed while checking ownership.');
   fs.unlinkSync(resolved.targetPath);
   return {
     path: resolved.relPosix,
@@ -613,7 +609,7 @@ export function workspaceListFiles(workspaceRoot, { relDir = '.', maxDepth = 3, 
       }
 
       if (st.isDirectory()) {
-        if (DEFAULT_IGNORED_DIRS.has(item.name)) continue;
+        if (isIgnoredDirectory(item.name)) continue;
         entries.push({
           path: toPosixRelative(realRoot, realItem) + '/',
           type: 'dir',
@@ -640,7 +636,7 @@ export function workspaceListFiles(workspaceRoot, { relDir = '.', maxDepth = 3, 
   };
 }
 
-export function workspaceReadFile(workspaceRoot, { relPath, startLine = 1, endLine = null, tailLines = null, deadline } = {}, config = {}) {
+export function workspaceReadFile(workspaceRoot, { relPath, startLine = 1, startByte = 0, endLine = null, tailLines = null, deadline } = {}, config = {}) {
   if (!relPath || typeof relPath !== 'string') throw new Error('rel_path is required.');
   const limits = config.readOnlyLimits || {};
   const maxBytes = limits.maxFileBytes || 262144;
@@ -649,19 +645,21 @@ export function workspaceReadFile(workspaceRoot, { relPath, startLine = 1, endLi
   if (isSensitiveFile(realTarget, config)) throw new Error('Access denied: reading sensitive credential/secret files is blocked.');
   if (!fs.statSync(realTarget).isFile()) throw new Error('Target is not a regular file.');
   const tail = tailLines != null;
+  if (!Number.isSafeInteger(startByte) || startByte < 0 || (tail && startByte))
+    throw new Error('start_byte must be a nonnegative integer for a line read.');
   const start = Math.max(1, Math.floor(Number(startLine) || 1));
   const end = Math.min(start + maxLines - 1, endLine == null ? Infinity : Math.max(start, Number(endLine)));
   const cap = tail ? Math.max(1, Math.min(maxLines, Math.floor(Number(tailLines) || 50))) : maxLines;
   const selected = [];
-  let used = 0, clipped = false, full = false, omitted = false;
+  let used = 0, clipped = false, full = false, omitted = false, resumeByte = null;
   const meta = scanText(realTarget, {
-    hash: true, lineBytes: maxBytes, maxBytes: limits.maxScanBytes || 256 * 1024 * 1024,
+    startLine: start, startByte, hash: true, lineBytes: maxBytes, maxBytes: limits.maxScanBytes || 256 * 1024 * 1024,
     deadline: deadline ?? Date.now() + 8000,
   }, (line, no, overflow, last) => {
     if (tail ? (last && !line && no > 1) : (full || no < start || no > end)) return;
     let text = no + ': ' + line;
     let bytes = Buffer.byteLength(text) + 1;
-    if (!tail && selected.length && used + bytes > maxBytes) {
+    if (!tail && selected.length && (overflow || used + bytes > maxBytes)) {
       full = true;
       return;
     }
@@ -669,6 +667,11 @@ export function workspaceReadFile(workspaceRoot, { relPath, startLine = 1, endLi
       text = utf8Prefix(text, maxBytes - 1);
       bytes = Buffer.byteLength(text) + 1;
       clipped = true;
+      if (!tail) {
+        const taken = bytes - 1 - Buffer.byteLength(no + ': ');
+        if (taken > 0) resumeByte = startByte + taken;
+        full = true;
+      }
     }
     while (tail && selected.length && (selected.length >= cap || used + bytes > maxBytes)) {
       omitted = true;
@@ -678,7 +681,7 @@ export function workspaceReadFile(workspaceRoot, { relPath, startLine = 1, endLi
     used += bytes;
   });
   const actualEnd = selected.at(-1)?.no ?? start - 1;
-  const next = !tail && actualEnd < meta.totalLines ? actualEnd + 1 : null;
+  const next = resumeByte != null ? actualEnd : !tail && actualEnd < meta.totalLines ? actualEnd + 1 : null;
   return {
     path: toPosixRelative(realRoot, realTarget),
     startLine: selected[0]?.no ?? start,
@@ -687,6 +690,7 @@ export function workspaceReadFile(workspaceRoot, { relPath, startLine = 1, endLi
     truncated: clipped || omitted || next != null,
     lineTruncated: clipped,
     nextStartLine: next,
+    nextStartByte: resumeByte ?? (next != null ? 0 : null),
     content: selected.map(item => item.text).join('\n'),
   };
 }
@@ -707,10 +711,11 @@ export function workspaceSearch(
   if (!fs.statSync(realTarget).isDirectory()) throw new Error('Search root is not a directory.');
   if (glob && (typeof glob !== 'string' || glob.length > 256)) throw new Error('Invalid glob.');
   const globRe = glob ? globToRegExp(glob) : null;
-  const pattern = regex ? new RegExp(query, caseSensitive ? '' : 'i') : null;
-  const needle = caseSensitive ? query : query.toLowerCase();
-  const test = filterLine || (pattern ? line => pattern.test(line)
-    : line => (caseSensitive ? line : line.toLowerCase()).includes(needle));
+  const pattern = new RegExp(regex ? query : query.replace(/[.*+?$^{}()|[\]\\]/g, '\\$&'), caseSensitive ? '' : 'i');
+  const test = filterLine || ((line) => {
+    const hit = pattern.exec(line);
+    return hit && { column: hit.index + 1 };
+  });
   const matches = [];
   const skipped = {};
   const skip = reason => { skipped[reason] = (skipped[reason] || 0) + 1; };
@@ -743,7 +748,7 @@ export function workspaceSearch(
       if (Date.now() > deadline) { skip('timeBudget'); stopped = true; return; }
       const file = path.join(current, item.name);
       if (item.isSymbolicLink()) { skip('symlink'); continue; }
-      if (item.isDirectory() && DEFAULT_IGNORED_DIRS.has(item.name)) continue;
+      if (item.isDirectory() && isIgnoredDirectory(item.name)) continue;
       const rel = toPosixRelative(realRoot, file);
       if (item.isFile() && globRe && !globRe.test(rel) && !globRe.test(item.name)) continue;
       if (item.isFile() && isSensitiveFile(file, config)) continue;
@@ -769,8 +774,30 @@ export function workspaceSearch(
           if (overflow) skip('longLine');
           const hit = test(line);
           if (!hit) return;
-          const row = { path: rel, line: no, text: line.slice(0, 300), ...(typeof hit === 'object' ? hit : {}) };
-          const bytes = Buffer.byteLength(JSON.stringify(row));
+          const index = (hit.column || 1) - 1;
+          const width = Math.max(300, query.length);
+          let start = Math.max(0, index - Math.floor((width - query.length) / 2));
+          if (start && /[\uDC00-\uDFFF]/.test(line[start])) start--;
+          let end = Math.max(start + width, index + query.length);
+          if (end < line.length && /[\uDC00-\uDFFF]/.test(line[end])) end++;
+          const row = {
+            path: rel, line: no, text: line.slice(start, end), fragmentColumn: start + 1,
+            byteOffset: Buffer.byteLength(line.slice(0, index)), ...hit,
+          };
+          let bytes = Buffer.byteLength(JSON.stringify(row));
+          if (bytes > byteCap) {
+            // Retain the match even with a small output budget. Resume on a new
+            // page only if the full record would fit that page.
+            row.fragmentColumn = index + 1;
+            row.text = '';
+            const available = byteCap - Buffer.byteLength(JSON.stringify(row));
+            row.text = utf8Prefix(line.slice(index, end), Math.max(0, available));
+            if (!row.text || (!regex && !filterLine && row.text.length < query.length)) {
+              skip('outputBudget');
+              return;
+            }
+            bytes = Buffer.byteLength(JSON.stringify(row));
+          }
           if (matches.length >= matchCap || outputBytes + bytes > byteCap) {
             if (!matches.length) skip('outputBudget');
             else nextCursor = encode(rel, no);
@@ -866,15 +893,13 @@ export function workspaceWriteMedia(
     throw new Error(`Media write rejected: task cumulative write volume exceeds limit (${maxTotalBytes} bytes).`);
   }
 
-  const { bytes, sha256 } = atomicWriteBuffer(resolved.targetPath, resolved.realRoot, buf);
   return {
     path: resolved.relPosix,
     mimeType: mediaInfo.mimeType,
     kind: mediaInfo.kind,
     created: !resolved.existed,
     overwritten: resolved.existed,
-    bytes,
-    sha256,
+    ...atomicWriteBuffer(resolved.targetPath, resolved.realRoot, buf, null, resolved.existed ? undefined : null),
   };
 }
 

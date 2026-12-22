@@ -29,7 +29,7 @@ export function parallelLimit(n) {
 }
 
 function normalizeGroup(args) {
-  const groupFields = new Set([...commonKeys, 'provider', 'tasks', 'max_parallel']);
+  const groupFields = new Set([...commonKeys, 'provider', 'caller_mode', 'tasks', 'max_parallel']);
   const memberFields = new Set([
     ...commonKeys,
     'key',
@@ -73,7 +73,7 @@ function normalizeGroup(args) {
       String(memberMode).trim().toLowerCase() === 'readonly'
     )
       delete inherited.write_subdir;
-    members.set(item.key, { ...inherited, ...item, provider: args.provider, depends_on: deps });
+    members.set(item.key, { ...inherited, ...item, caller_mode: args.caller_mode, provider: args.provider, depends_on: deps });
   }
   const visiting = new Set(),
     seen = new Set();
@@ -141,19 +141,37 @@ function plan(store, config, args, followup) {
     .toLowerCase();
   if (mode && !['readonly', 'write', 'full'].includes(mode))
     throw Error('Invalid mode. Expected "readonly", "write", or "full".');
-  const allowWrite =
-    args.allow_write ??
-    metadata.allow_write ??
-    (mode ? mode !== 'readonly' : Boolean(followup && parent.allowWrite));
-  const allowExec =
-    args.allow_exec ?? metadata.allow_exec ?? (mode ? mode === 'full' : Boolean(followup && parent.allowExec));
+  // The authenticated local caller knows its own sandbox. The HTTP server's
+  // account, remote model, task text and metadata cannot supply this ceiling.
+  const caller = args.caller_mode;
+  if (caller !== undefined && !['readonly','write','full'].includes(caller))
+    throw Error('Invalid caller_mode. Expected readonly, write, or full.');
+  const inherited = followup && parent;
+  const automatic = caller !== undefined && !mode;
+  const scope = args.write_subdir === undefined && inherited ? parent.writeSubdir : args.write_subdir;
+  const defaultWrite = automatic
+    ? Boolean(workspace && caller !== 'readonly' && config.allowWorkspaceWrite !== false)
+    : mode ? mode !== 'readonly' : Boolean(inherited && parent.allowWrite);
+  const allowWrite = args.allow_write ?? metadata.allow_write ?? defaultWrite;
+  const defaultExec = automatic
+    ? Boolean(allowWrite && caller === 'full' && !scope && config.allowCommandExec !== false)
+    : mode ? mode === 'full' : Boolean(inherited && parent.allowExec);
+  const allowExec = args.allow_exec ?? metadata.allow_exec ?? defaultExec;
+  if (caller !== undefined) {
+    if ((caller === 'readonly' && (allowWrite || allowExec)) || (caller !== 'full' && allowExec))
+      throw Error('Requested permissions exceed caller_mode.');
+    if ((mode === 'readonly' && (allowWrite || allowExec)) || (mode === 'write' && allowExec))
+      throw Error('Explicit flags conflict with the requested restricted mode.');
+    if (allowExec && (!allowWrite || scope))
+      throw Error('Shell access cannot enforce read-only or subdirectory restrictions.');
+  }
   if ((allowWrite || allowExec) && !workspace)
     throw Error('allow_write=true or allow_exec=true requires a valid workspace directory.');
   if (allowWrite && config.allowWorkspaceWrite === false)
     throw Error('allowWorkspaceWrite is disabled globally in config.json.');
   if (allowExec && config.allowCommandExec === false)
     throw Error('allowCommandExec is disabled globally in config.json.');
-  const subdir = args.write_subdir === undefined && followup && allowWrite ? parent.writeSubdir : args.write_subdir;
+  const subdir = allowWrite ? scope : args.write_subdir;
   if (subdir && (!workspace || !allowWrite))
     throw Error('write_subdir requires both workspace and allow_write=true.');
   let writeSubdir,
@@ -283,7 +301,7 @@ export function enqueue(store, config, args, action) {
 export function taskExtras(store, taskId) {
   const row = store.db
     .prepare(
-      `SELECT q.state,q.reason,m.group_id,m.member_key,m.depends_json,t.status
+      `SELECT q.state,q.reason,q.admitted_ms,m.group_id,m.member_key,m.depends_json,t.status
     FROM task_queue q JOIN tasks t USING(task_id) LEFT JOIN task_group_members m USING(task_id) WHERE task_id=?`,
     )
     .get(taskId);
@@ -292,6 +310,8 @@ export function taskExtras(store, taskId) {
     ...(row?.group_id
       ? { group_id: row.group_id, member_key: row.member_key, depends_on: JSON.parse(row.depends_json) }
       : {}),
+    ...(['queued','dispatched'].includes(row?.status) && row.state === 'ready' ?
+      { claim_deadline: store.scheduler?.claimDeadline(row.admitted_ms) ?? null } : {}),
     ...(row?.status === 'queued'
       ? {
           queue_state: row.state,

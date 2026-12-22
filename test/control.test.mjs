@@ -113,7 +113,7 @@ test('an older progress schema can acknowledge only explicitly delivered instruc
   const note = 'ACK ' + msg.control_id + ' received';
   const premature = await use('update_task_progress', { ...auth, note });
   assert.ok(premature.denied);
-  const view = await use('get_local_task', { task_id: auth.task_id });
+  const view = await use('get_local_task', auth);
   assert.equal(view.task_control.ack_through, msg.control_id);
   assert.ok((await use('update_task_progress', { ...auth, note: 'quoted ' + note })).task_control.pending);
   const ack = await use('update_task_progress', { ...auth, note });

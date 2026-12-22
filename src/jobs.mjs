@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { acceptanceVersion } from './acceptance.mjs';
+import { beginAcceptanceCheck } from './acceptance.mjs';
 import { timingSafeEqualStr } from './db.mjs';
 import { backgroundJobsByTask, checkBlockedCommand, startWorkspaceCommand } from './exec.mjs';
 
@@ -137,7 +137,7 @@ function start(args, task, store, config) {
   for (const entries of backgroundJobsByTask.values()) count += entries.size;
   if (count >= 256) throw new Error('Background job capacity reached. Finish or cancel older tasks first.');
 
-  const writeVersion = acceptanceVersion(store, task, config);
+  const finishCheck = beginAcceptanceCheck(store, task, config, command);
   const proc = startWorkspaceCommand(
     task.workspace,
     {
@@ -181,7 +181,7 @@ function start(args, task, store, config) {
     try {
       store.recordWorkspaceCommand({
         taskId: task.taskId,
-        writeVersion,
+        writeVersion: finishCheck?.(),
         relCwd: result.cwd,
         command: result.command,
         exitCode: result.exit_code,

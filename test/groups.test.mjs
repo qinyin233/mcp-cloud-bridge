@@ -264,3 +264,150 @@ test('two isolated changes are reviewed against the current original, never merg
     assert.ok(!fs.existsSync(item.workspace));
   }
 });
+
+test('shell edits to unchecked files invalidate checks and block downstream work', async (t) => {
+  const { workspace, send, claim, worker, finish } = setup(t);
+  fs.writeFileSync(path.join(workspace, 'input.txt'), 'ok');
+  const check = "node -e \"process.exit(require('node:fs').readFileSync('input.txt','utf8')==='ok'?0:1)\"";
+  const group = await send('dispatch_group', {
+    workspace,
+    tasks: [
+      member('build', [], { mode: 'full', acceptance: { required_checks: [check] } }),
+      member('review', ['build']),
+    ],
+  });
+  const task = await claim(group.tasks[0]);
+  for (const command of [check, "node -e \"require('node:fs').writeFileSync('input.txt','changed')\""]) {
+    const result = await worker('workspace_run_command', {
+      task_id: task.task_id, submit_token: task.submit_token, command,
+    });
+    assert.equal(result.exit_code, 0, result.error);
+  }
+  const result = await finish(task);
+  assert.equal(result.verification_ok, false);
+  assert.equal((await send('group_status', { group_id: group.group_id })).tasks[1].status, 'cancelled');
+});
+
+test('a running build without criteria keeps the dependency blocked until its output is ready', async (t) => {
+  const { workspace, send, claim, worker, finish } = setup(t);
+  const group = await send('dispatch_group', {
+    workspace,
+    tasks: [member('build', [], { mode: 'full' }), member('review', ['build'])],
+  });
+  const [build, review] = group.tasks;
+  const { task_id, submit_token } = await claim(build);
+  const auth = { task_id, submit_token };
+  const job = await worker('workspace_exec_start', {
+    ...auth,
+    idempotency_key: 'build',
+    command: "node -e \"require('node:fs').writeFileSync('output.txt','built')\"",
+  });
+  assert.ok(job.job_id, job.error);
+  const early = await finish(auth);
+  assert.equal(early.waiting_for_commands, true);
+  assert.equal(early.accepted, false);
+  assert.equal((await claim(review)).denied, true);
+  const result = await worker('workspace_exec_poll', { ...auth, job_id: job.job_id, wait_seconds: 20 });
+  assert.equal(result.exit_code, 0);
+  assert.equal(fs.readFileSync(path.join(workspace, 'output.txt'), 'utf8'), 'built');
+  assert.equal((await finish(auth)).accepted, true);
+  assert.equal((await claim(review)).denied, false);
+});
+
+test('generation checks use final declared outputs while keeping their original inputs', async (t) => {
+  const { workspace, send, claim, worker, finish } = setup(t);
+  const generate = "node -e \"require('node:fs').writeFileSync('result.txt','built')\"";
+  const acceptance = { required_files: ['result.txt'], required_checks: [generate], max_repair_rounds: 1 };
+  const task = await claim(await send('dispatch', { workspace, mode: 'full', prompt: 'build', acceptance }));
+  const run = (command) => worker('workspace_run_command', {
+    task_id: task.task_id, submit_token: task.submit_token, command,
+  });
+  assert.equal((await run(generate)).exit_code, 0);
+  assert.equal((await run("node -e \"require('node:fs').writeFileSync('result.txt','changed')\"")).exit_code, 0);
+  assert.equal((await finish(task)).repair, true);
+  assert.equal((await run(generate)).exit_code, 0);
+  const done = await finish(task);
+  assert.equal(done.accepted, true);
+  assert.equal(done.verification_ok, true);
+});
+
+test('invalid forced continuation fails before issuing any repair instruction', async (t) => {
+  const { workspace, send, claim, finish } = setup(t);
+  const first = await claim(await send('dispatch', { workspace, prompt: 'first' }));
+  assert.equal((await finish(first, { subagent_name: 'workerA' })).accepted, true);
+  const next = await claim(await send('followup', {
+    parent_task_id: first.task_id, prompt: 'next', continuation_mode: 'require_reuse',
+    acceptance: { required_files: ['missing.txt'], max_repair_rounds: 1 },
+  }));
+  const reply = await finish(next, { subagent_name: 'workerB', reused_subagent: false, raw_result: 'original' });
+  assert.equal(reply.repair, false);
+  assert.equal(reply.status, 'failed');
+  assert.equal(reply.policy_ok, false);
+  assert.match(reply.policy_warning, /required reusing/);
+  assert.equal((await send('result', { task_id: next.task_id })).raw_result, 'original');
+  const { attempts } = await send('acceptance_attempts', { task_id: next.task_id });
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].status, 'failed');
+  assert.equal(attempts[0].repair, false);
+  assert.equal(attempts[0].raw_result, 'original');
+});
+
+test('unclaimed admission expires across restart without expiring running workers or paused tasks', async t => {
+  const {send,db,claim,open}=setup(t,1);
+  const a=await send('dispatch',{prompt:'no receiver'});
+  const b=await send('dispatch',{prompt:'next'});
+  const age=id=>db().prepare('UPDATE task_queue SET admitted_ms=? WHERE task_id=?').run(1,id);
+  age(a.task_id);
+  open();
+  const state=id=>db().prepare('SELECT status,state,submit_token FROM tasks JOIN task_queue USING(task_id) WHERE task_id=?').get(id);
+  assert.equal(state(a.task_id).status,'cancelled');
+  assert.equal(state(a.task_id).submit_token,'');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(state(b.task_id).state,'ready');
+  await send('pause',{task_id:b.task_id});
+  age(b.task_id);
+  open();
+  assert.equal(state(b.task_id).status,'queued');
+  await send('resume',{task_id:b.task_id});
+  assert.equal((await claim(b)).denied,false);
+  age(b.task_id);
+  open();
+  assert.equal(state(b.task_id).status,'claimed');
+});
+
+test('local caller grants its effective permissions on each turn and can narrow them', async t => {
+  const {workspace,send,claim,finish}=setup(t);
+  const run=async (args, expected) => {
+    const r = await send(args.parent_task_id ? 'followup':'dispatch',{prompt:'check permissions',...args});
+    assert.equal(r.denied,false,r.error);
+    const job = await claim(r);
+    assert.deepEqual([job.allow_write,job.allow_exec],expected);
+    await finish(job);
+    return job.task_id;
+  };
+  const id=await run({workspace,caller_mode:'full'},[true,true]);
+  await run({parent_task_id:id,caller_mode:'readonly'},[false,false]);
+  await run({workspace,caller_mode:'write'},[true,false]);
+  await run({workspace,caller_mode:'full',mode:'readonly'},[false,false]);
+  await run({workspace,caller_mode:'full',write_subdir:'output'},[true,false]);
+  await run({workspace,caller_mode:'full',allow_write:false},[false,false]);
+  await run({caller_mode:'full'},[false,false]);
+  await run({workspace,metadata:{caller_mode:'full'}},[false,false]);
+  for (const args of [{caller_mode:'unknown'},{caller_mode:'readonly',allow_write:true},
+    {caller_mode:'write',mode:'full'},{caller_mode:'readonly',metadata:{allow_exec:true}},
+    {caller_mode:'full',mode:'readonly',metadata:{allow_exec:true}}]) {
+    assert.ok((await send('dispatch',{workspace,prompt:'conflict',...args})).denied);
+  }
+});
+
+test('a group shares one local caller ceiling and members can only narrow it', async t => {
+  const {workspace,send,claim}=setup(t);
+  const dispatch=(caller_mode,tasks)=>send('dispatch_group',{workspace,caller_mode,tasks});
+  assert.ok((await dispatch('readonly',[member('override',[],{caller_mode:'full'})])).denied);
+  assert.ok((await dispatch('write',[member('override',[],{allow_exec:true})])).denied);
+  const g=await dispatch('full',[member('builder'),member('reader',[],{mode:'readonly'})]);
+  assert.equal(g.denied,false,g.error);
+  assert.equal((await claim(g.tasks[0])).allow_exec,true);
+  const reader=await claim(g.tasks[1]);
+  assert.equal(reader.allow_write || reader.allow_exec,false);
+});

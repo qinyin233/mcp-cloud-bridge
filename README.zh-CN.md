@@ -3,13 +3,23 @@
 [English](./README.md) | **简体中文**
 
 [![CI](https://github.com/qinyin233/mcp-cloud-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/qinyin233/mcp-cloud-bridge/actions/workflows/ci.yml)
-[![Node](https://img.shields.io/badge/node-%3E%3D22.5%20(Node%2024%20LTS)-brightgreen)](#运行要求)
+[![Node](https://img.shields.io/badge/node-%3E%3D22.22.1%20(Node%2024%20LTS)-brightgreen)](#运行要求)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-blue)](#核心特性)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
 
 一个**零第三方依赖的双端口本地 MCP 桥接服务**，通过 **MCP Events（`2026-07-28`）** 将本地编程智能体连接到云端智能体。本地客户端可以派发任务、随时补充要求、检查改动并获取原样回传的结果。
 
 ---
+
+## v1.2.1 升级与维护
+
+- 使用 Node.js 22.22.1 或更高版本。升级后刷新本地与云端工具清单。旧启动脚本只保存 PID，请先核对进程路径、启动时间、端口和配置文件，再停旧实例。新版脚本会拒绝操作未核实的存活实例。
+- 每次派发、续接和派发任务组时，本地主代理在顶层传入当前权限 `caller_mode`。无沙箱且完全访问时，带工作区的子任务默认获得 `full`，可读写并运行命令。只能在工作区写入时传 `write`，只读或无法确认时传 `readonly`。用户明确要求限制时用 `mode` 收窄。限制写入子目录时不会自动给命令权限。桥接器无法独立探测主代理沙箱，按本地声明和服务端限制执行。旧客户端可直接传等效的 `mode`。
+- `allowedWorkspaceRoots` 为空时只接受不带工作区的任务。每个本地令牌均有管理权限，只交给可信客户端。命令使用服务账户的系统权限。
+- 同一个任务只由一个工作者领取。首次调用 `get_local_task` 可附带新生成的私有随机 `claim_id`（16–128 位字母、数字、下划线或连字符）。网络重试沿用它，成功后可改用本任务的 `submit_token` 重读。重复通知交给原工作者。旧客户端首次可只传任务 ID，丢失响应且没有重试标识时须由本地端取消后重新派发。
+- 已获名额但尚未领取的任务，在投递尝试结束后默认可领取 1800 秒。通过 `claim_deadline` 查看截止时间。仅在未领取时用 `bridge_redeliver` 重新投递并续期。暂停时不回收，恢复时重新计时，检查间隔最多 30 秒。过期取消任务并释放名额，已领取和正在执行的任务不受影响。`unclaimedTaskTimeoutSeconds` 可设 1–604800 秒，设 0 关闭。
+- 文本编辑要求 UTF-8，任务创建的文件被其他操作改写后拒绝删除。旧历史没有文件版本凭据，不能据此删除。路径附件在派发后变更时，请确认新版再重新派发。长行用搜索结果的 `byteOffset` 配合 `start_byte` 定位，后续沿用 `nextStartLine` 与 `nextStartByte`。
+- `npm run history -- --days 90` 只预览数据库占用和可清理记录数。备份后显式追加 `--apply` 才会删除到期历史、旧审计事件和过期订阅。仍活跃或近期使用的关联会话、分支、任务组、未清理副本均保留。不会自动清理数据库。IP 限流表与认证失败表各自默认最多记录 8192 个地址，可调整 `security.maxTrackedIps`。
 
 ## 为什么需要 `mcp-cloud-bridge`？
 
@@ -39,9 +49,9 @@ flowchart LR
 
 ## 核心特性
 
-- **零第三方依赖**：纯 Node.js（`>= 22.5.0`，内置 `node:sqlite`、原生 `fetch`、`node:crypto`）。
+- **零第三方依赖**：纯 Node.js（`>= 22.22.1`，内置 `node:sqlite`、原生 `fetch`、`node:crypto`）。
 - **多提供方隔离**。通过 `providers.<name>` 分别配置路由、密钥、出口 IP 段与 Webhook 白名单，任务和订阅按提供方隔离。
-- **最小权限分级预设**：每次派发由本地主模型按任务意图选择 `mode: "readonly"`（默认只读）、`"write"`（受控读写，可用 `write_subdir` 隔离目录）或 `"full"`（读写 + 本机命令执行）。
+- **子任务权限**由主代理按本轮实际权限传递。支持 `readonly`、`write`、`full` 三档。
 - **两层会话续接**。默认先按已记录的 `subagent_name` 尝试复用原代理。原代理不可用时，新代理可以根据 SQLite 检查点接手。
 - **软熔断与双端取消（`bridge_cancel`）**：原子标记取消、立即断权、强杀本机运行中的子进程树，并推送签名 `local_task.cancelled` 事件通知云端中断。
 - **双向多模态传输**：派发/续接支持 `attachments` 直传图片、PDF、音频；云端也可按需调用 `workspace_read_media` / `workspace_write_media`（单媒体上限 10 MiB，HTTP 请求体上限 24 MiB）。
@@ -98,6 +108,10 @@ flowchart LR
 
 `bridge_dispatch`、`bridge_followup` 或组内成员可设置 `acceptance`。至少提供一项文件或命令。桥接检查工作区内的普通文件及本任务的命令审计。必跑命令需要执行权限，最后一次编辑后在工作区根目录逐条原样执行，按最近启动的同名命令判定。有命令时默认要求退出码为 0。显式设 `require_tests_pass: false` 仍需正常执行完毕。
 
+先运行会生成 `required_files` 的检查，再运行依赖产物的检查。桥接在每条必跑命令启动时记录输入文件的路径、身份、大小、权限和修改时间等元数据摘要，在退出时记录声明产物的版本。提交时，两者都必须与当前工作区一致。改动源文件或产物后重跑受影响的检查。多个产物需要一起更新时，可用一条构建命令生成它们。交卷前请等所有命令结束，或显式停止不再需要的作业。即使未设置验收条件，仍有活动命令时也会收到 `waiting_for_commands`。强制续接违约会直接归档为失败。
+
+输入扫描不跟随链接，跳过文件列表默认忽略的目录，以及 `.pytest_cache`、`.ruff_cache`、`.mypy_cache`。对这些目录中的具体文件，可按写入策略允许的范围用 `required_files` 明确指定。元数据校验无法证明外部依赖和链接目标未变。每次扫描限 10,000 个条目、64 层目录和 1 秒。扫描不完整时，检查无法通过，请缩小工作区或检查访问权限后重跑。
+
 收到 `repair: true` 时，原代理在同一任务中修复、重跑检查并再次提交。主动重跑后台检查时更换作业幂等键。`max_repair_rounds` 默认 0，最多 10。等待运行中的命令结束不消耗返工次数。`bridge_acceptance_attempts(task_id)` 可查看各次提交原文和证据。分别检查 `status`、`policy_ok` 与 `verification_ok`。返工耗尽后可能已交卷但验收失败。未指定验收条件时不报告通过。
 
 ### 审查并合并副本
@@ -119,13 +133,13 @@ flowchart LR
 
 更新[云端代理指令](./docs/cloud-agent-prompt.md)，让代理处理组内消息和返工要求。可选的 `local_task.control` 事件会提醒现有代理读取新指令。未订阅该事件时，代理仍可轮询 `get_task_control`。
 
-控制操作可传 `idempotency_key` 对重试去重。旧工具列表缺少回执字段时，用 `get_local_task` 检查 `task_control` 和附件，处理完后发送进度消息。将 `note` 写成 `ACK 8 已理解`，其中 8 替换为本轮已处理的 `ack_through`。
+控制操作可传 `idempotency_key` 对重试去重。旧工具列表缺少回执字段时，用 `get_local_task` 携带 `submit_token` 检查 `task_control` 和附件，处理完后发送进度消息。将 `note` 写成 `ACK 8 已理解`，其中 8 替换为本轮已处理的 `ack_through`。
 
 查询进度时，把 `bridge_progress` 返回的 `next_id` 作为下次的 `after_id`，单次最长等待 30 秒。工作区暂停期间仍可查看和停止后台作业。
 
 ## 运行要求
 
-- **Node.js `>= 22.5.0`**（推荐 Node.js 24 LTS）
+- **Node.js `>= 22.22.1`**（推荐 Node.js 24 LTS）
 - 可选：**`cloudflared`**（或任意 HTTPS 反向代理/隧道）用于将 `remotePort`（`18766`）暴露给云端智能体
 
 ---

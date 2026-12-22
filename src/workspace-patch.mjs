@@ -1,34 +1,9 @@
-import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { isUtf8 } from 'node:buffer';
 import { resolveSafeWriteTarget, atomicWriteBuffer } from './workspace.mjs';
+import { loadVersion, writeReceipt } from './workspace-version.mjs';
 import { utf8Prefix } from './text-scan.mjs';
 
 const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
-const conflict = (path) => new Error('Version conflict: read ' + path + ' again before patching.');
-
-function loadVersion(target, expected, max) {
-  const { targetPath, relPosix } = target;
-  if (!target.existed) throw conflict(relPosix);
-  const fd = fs.openSync(targetPath, 'r');
-  try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.size > max)
-      throw new Error('Patch requires an existing regular file within the write size limit.');
-    const data = Buffer.alloc(stat.size);
-    let offset = 0;
-    while (offset < data.length) {
-      const n = fs.readSync(fd, data, offset, data.length - offset, offset);
-      if (!n) throw conflict(relPosix);
-      offset += n;
-    }
-    if (fs.fstatSync(fd).size !== data.length || sha(data) !== expected) throw conflict(relPosix);
-    if (data.includes(0) || !isUtf8(data)) throw new Error('Patch requires UTF-8 text.');
-    return { data, mode: stat.mode };
-  } finally {
-    fs.closeSync(fd);
-  }
-}
 
 // All edits use the original snapshot, never text newly inserted by another edit.
 // Match LF input to CRLF on Windows, leaving unedited bytes untouched.
@@ -39,7 +14,8 @@ function editText(original, edits, maxBytes) {
     resultBytes = Buffer.byteLength(original);
   const changes = edits
     .map(({ old_text: old, new_text: replacement }) => {
-      if (typeof old !== 'string' || old === '' || typeof replacement !== 'string' || replacement.includes('\0')) {
+      if (typeof old !== 'string' || old === '' || !old.isWellFormed() ||
+          typeof replacement !== 'string' || !replacement.isWellFormed() || replacement.includes('\0')) {
         throw new Error('Each edit requires nonempty old_text and UTF-8 new_text.');
       }
       inputBytes += Buffer.byteLength(old) + Buffer.byteLength(replacement);
@@ -161,8 +137,8 @@ export function patchFiles({ files }, { task, store, config }, apply) {
     for (const plan of plans) {
       const { result } = plan;
       const target = resolve(result.path);
-      const { mode } = loadVersion(target, result.before_sha256, maxFile);
-      atomicWriteBuffer(target.targetPath, target.realRoot, plan.after, mode);
+      const { mode, stamp } = loadVersion(target, result.before_sha256, maxFile);
+      const write = atomicWriteBuffer(target.targetPath, target.realRoot, plan.after, mode, stamp);
       written.push(plan);
       store.recordWorkspaceWrite({
         taskId: task.taskId,
@@ -171,6 +147,7 @@ export function patchFiles({ files }, { task, store, config }, apply) {
         createdNew: false,
         bytes: result.bytes,
         sha256: result.sha256,
+        receipt: write[writeReceipt],
       });
     }
     store.db.exec('RELEASE workspace_patch');
@@ -179,8 +156,8 @@ export function patchFiles({ files }, { task, store, config }, apply) {
     for (const { result, before } of written.reverse()) {
       try {
         const target = resolve(result.path);
-        const { mode } = loadVersion(target, result.sha256, maxFile);
-        atomicWriteBuffer(target.targetPath, target.realRoot, before, mode);
+        const { mode, stamp } = loadVersion(target, result.sha256, maxFile);
+        atomicWriteBuffer(target.targetPath, target.realRoot, before, mode, stamp);
       } catch {
         failed.push(result.path);
       }

@@ -1,11 +1,12 @@
 import { remoteSharingTools, runSharingTool, sharingSummary } from './sharing.mjs';
-import { acceptanceVersion, acceptanceInfo } from './acceptance.mjs';
+import { beginAcceptanceCheck, acceptanceInfo } from './acceptance.mjs';
 import { dependencies } from './scheduler.mjs';
 import { submit } from './submission.mjs';
 import { continuationPlan, HANDOFF_SCHEMA } from './continuation.mjs';
 import { controlEvent, controlTool, includeControls, controlGate, recordProgress, appendEvent, pollControl, controlInstruction } from './control.mjs';
 import { jobTools, runJobTool } from './jobs.mjs';
 import { explorationTools, explorationAccess, runExploration } from './exploration.mjs';
+import { writeReceipt } from './workspace-version.mjs';
 import { timingSafeEqualStr } from './db.mjs';
 import { principalFor } from './identity.mjs';
 import { detectCommandShell, runWorkspaceCommand } from './exec.mjs';
@@ -26,7 +27,7 @@ import {
   workspaceWriteMedia,
 } from './workspace.mjs';
 
-const SUPPORTED_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'];
+import { remoteVersions as SUPPORTED_VERSIONS, version } from './protocol.mjs';
 
 const EVENT_DEFINITIONS = [
   controlEvent,
@@ -113,7 +114,7 @@ const REMOTE_TOOLS = [
     description:
       'Claim and fetch the full prompt, optional context, submit_token, and execution_contract for a local_task.created event. Call this first when woken up by local_task.created.',
     annotations: {
-      readOnlyHint: true,
+      readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: true,
       openWorldHint: false,
@@ -122,6 +123,9 @@ const REMOTE_TOOLS = [
       type: 'object',
       properties: {
         task_id: { type: 'string', description: 'Task ID received in the local_task.created webhook payload.' },
+        claim_id: { type: 'string', pattern: '^[a-zA-Z0-9_-]{16,128}$',
+          description: 'Generate a private random key per worker before claiming. Reuse it only to recover the same claim.' },
+        submit_token: { type: 'string', description: 'For re-reading an existing claim instead of using claim_id.' },
       },
       required: ['task_id'],
       additionalProperties: false,
@@ -249,6 +253,7 @@ const REMOTE_TOOLS = [
         task_id: { type: 'string' },
         rel_path: { type: 'string', description: 'Relative file path inside workspace.' },
         start_line: { type: 'integer', minimum: 1, description: '1-based start line (default 1).' },
+        start_byte: { type: 'integer', minimum: 0, description: 'Zero-based UTF-8 byte offset on start_line. Use nextStartByte with nextStartLine, or byteOffset from search.' },
         end_line: { type: 'integer', minimum: 1, description: '1-based end line (inclusive, capped at 1500 lines per call).' },
       },
       required: ['task_id', 'rel_path'],
@@ -582,7 +587,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
             },
             serverInfo: {
               name: 'mcp-cloud-bridge-remote',
-              version: '1.2.0',
+              version,
             },
           },
         };
@@ -604,7 +609,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
             },
             serverInfo: {
               name: 'mcp-cloud-bridge-remote',
-              version: '1.2.0',
+              version,
             },
             instructions:
               'When woken by local_task.created, call get_local_task(task_id), execute the task (or delegate to a native subagent matching execution_contract), use scoped workspace tools when allowed, and submit the verbatim result via submit_task_result. When multiple local_task.created events arrive concurrently for different sessions, execute or spawn independent workers in parallel without serializing them and never mix task_id or submit_token across tasks.',
@@ -807,9 +812,9 @@ export function createRemoteMcpHandler({ store, config, log }) {
         }
         if (toolName === 'get_local_task') {
           const firstClaim = ['queued','dispatched'].includes(store.getTask(args.task_id)?.status);
-          const task = store.claimTask(args.task_id, provider);
+          const task = store.claimTask(args.task_id, provider, args);
           if (task && firstClaim) appendEvent(store,task.taskId,'claimed');
-          if (!task) return { jsonrpc: '2.0', id, result: toolErr('Task is closed.') };
+          if (!task) return { jsonrpc: '2.0', id, result: toolErr('Task is closed. If already claimed, retry only with the original claim_id or submit_token.') };
           const hasWorkspace = Boolean(task.workspace);
           const writeEnabled = hasWorkspace && task.allowWrite && config.allowWorkspaceWrite !== false;
           const execEnabled = hasWorkspace && task.allowExec && config.allowCommandExec !== false;
@@ -835,6 +840,8 @@ export function createRemoteMcpHandler({ store, config, log }) {
             try {
               if (att.source === 'workspace' && hasWorkspace && att.rel_path) {
                 const media = workspaceReadMedia(task.workspace, { relPath: att.rel_path }, config);
+                if (media.sha256 !== att.sha256)
+                  throw new Error('Attachment changed after dispatch. Ask the local client to review and dispatch it again.');
                 attachmentMeta.push({
                   filename: att.filename,
                   rel_path: media.path,
@@ -905,7 +912,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
             execution_contract: {
               control: controlInstruction,
               dependencies: 'depends_on controls execution order. Private copies are taken at dispatch. Do not assume that upstream edits have been merged. Read shared entries for peer findings.',
-              verification: 'For acceptance, verify required_files and run required_checks exactly from the workspace root after final edits. If submit_task_result returns repair=true, follow its instruction and resubmit on this task. Report a failure if blocked. Do not end before accepted=true.',
+              verification: 'Run required_checks exactly from the workspace root after final edits, generators first. Verify required_files. Wait for all commands or stop unwanted jobs before completion, even without criteria. On waiting_for_commands wait or stop, then resubmit. On repair=true follow the repair instruction on this task. Report a failure if blocked. Do not end before accepted=true.',
               required_model: task.requiredModel,
               required_reasoning_effort: task.requiredEffort,
               forbid_silent_downgrade: task.requiredModel !== 'auto' || task.requiredEffort !== 'auto',
@@ -994,6 +1001,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
               {
                 relPath: args.rel_path,
                 startLine: args.start_line ?? 1,
+                startByte: args.start_byte ?? 0,
                 endLine: args.end_line ?? null,
               },
               config
@@ -1065,6 +1073,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
               createdNew: res.created,
               bytes: res.bytes,
               sha256: res.sha256,
+              receipt: res[writeReceipt],
             });
             return { jsonrpc: '2.0', id, result: toolOk(res) };
           } catch (err) {
@@ -1104,6 +1113,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
               createdNew: false,
               bytes: res.bytes,
               sha256: res.sha256,
+              receipt: res[writeReceipt],
             });
             return { jsonrpc: '2.0', id, result: toolOk(res) };
           } catch (err) {
@@ -1122,13 +1132,12 @@ export function createRemoteMcpHandler({ store, config, log }) {
         if (toolName === 'workspace_delete_file') {
           try {
             const task = getWritableTask(store, config, args.task_id, args.submit_token, clientIp);
-            const createdSet = store.getTaskCreatedFilePaths(task.taskId);
             const res = workspaceDeleteFile(
               task.workspace,
               {
                 relPath: args.rel_path,
                 writeSubdir: task.writeSubdir,
-                createdPathsInTask: createdSet,
+                lookupOwner: (rel) => store.getTaskOwnedFile(task.taskId, rel),
               },
               config
             );
@@ -1158,7 +1167,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
           try {
             const task = getExecutableTask(store, config, args.task_id, args.submit_token, clientIp);
             const currentCount = store.getWorkspaceCommandCount(task.taskId);
-            const writeVersion = acceptanceVersion(store,task,config);
+            const finishCheck = beginAcceptanceCheck(store, task, config, args.command);
             const res = await runWorkspaceCommand(
               task.workspace,
               {
@@ -1178,7 +1187,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
               res.cancelled = true;
             }
             store.recordWorkspaceCommand({
-              writeVersion,
+              writeVersion: finishCheck?.(),
               taskId: task.taskId,
               relCwd: res.cwd,
               command: res.command,
@@ -1268,6 +1277,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
               createdNew: res.created,
               bytes: res.bytes,
               sha256: res.sha256,
+              receipt: res[writeReceipt],
             });
             return { jsonrpc: '2.0', id, result: toolOk(res) };
           } catch (err) {

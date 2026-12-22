@@ -5,7 +5,7 @@ import { continuationPlan } from './continuation.mjs';
 import { initControl, localControlTools, localControl, controlState } from './control.mjs';
 import { deliverWebhookEvent, getAllowedWebhookHosts } from './webhooks.mjs';
 
-const SUPPORTED_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+import { localVersions as SUPPORTED_VERSIONS, version } from './protocol.mjs';
 const MAX_WAIT_SECONDS = 60;
 
 function buildLocalTools(config) {
@@ -16,7 +16,7 @@ function buildLocalTools(config) {
     {
       name: 'bridge_dispatch',
       description:
-        'Dispatch a task to a configured remote cloud AI agent provider (waking it via signed MCP Events webhook) and retrieve its verbatim result. The calling local agent autonomously chooses the workspace capability tier via mode ("readonly" | "write" | "full") or allow_write/allow_exec using least privilege.',
+        'Dispatch a task to a configured remote cloud AI agent provider (waking it via signed MCP Events webhook) and retrieve its verbatim result. The local main agent sets caller_mode from its own permissions on each turn. With unsandboxed access and a workspace, grant full by default. Honor narrower user limits. For older clients, pass the equivalent mode directly.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -37,7 +37,7 @@ function buildLocalTools(config) {
             type: 'string',
             enum: ['readonly', 'write', 'full'],
             description:
-              'High-level capability preset decided by the local agent: "readonly" (research/audit, default), "write" (file read+write, no shell), "full" (file read+write + local shell command execution). Explicit allow_write/allow_exec override mode.',
+              'Optional task restriction within caller_mode. Without caller_mode, new tasks default to readonly and followups inherit prior permissions.',
           },
           allow_write: {
             type: 'boolean',
@@ -539,7 +539,7 @@ export function createLocalMcpHandler({ store, config, log }) {
             },
             serverInfo: {
               name: 'mcp-cloud-bridge-local',
-              version: '1.2.0',
+              version,
             },
           },
         };
@@ -561,7 +561,10 @@ export function createLocalMcpHandler({ store, config, log }) {
         if (actions.has(toolName)) {
           try {
             const data = await localControl(store,config,actions.get(toolName),args);
-            if (actions.get(toolName) === 'resume') store.scheduler.pump();
+            if (actions.get(toolName) === 'resume') {
+              store.scheduler.renew(args.task_id);
+              store.scheduler.pump();
+            }
             return { jsonrpc: '2.0', id, result: toolOk(data) };
           } catch (err) {
             return { jsonrpc: '2.0', id, result: toolErr(err.message) };
@@ -680,10 +683,13 @@ export function createLocalMcpHandler({ store, config, log }) {
               result: toolErr(`Cannot redeliver terminal task (${task.status}).`),
             };
           }
+          if (task.status === 'claimed' || task.status === 'running') {
+            return { jsonrpc: '2.0', id, result: toolErr('Task already claimed. Use task control instead.') };
+          }
           if (!store.scheduler.canRedeliver(task.taskId)) {
             return { jsonrpc: '2.0', id, result: toolErr('Task is waiting for admission or delivery is in progress.') };
           }
-          const push = await pushTaskToSubscribers({ store, config, task, log });
+          const push = await store.scheduler.redeliver(task);
           return {
             jsonrpc: '2.0',
             id,

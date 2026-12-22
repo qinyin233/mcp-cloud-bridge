@@ -23,61 +23,40 @@ if (-not (Test-Path $cfCfg)) {
 
 New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 
-$bridgePidFile = Join-Path $dataDir 'bridge.pid'
-$bridgeOutLog = Join-Path $dataDir 'bridge.out.log'
-$bridgeErrLog = Join-Path $dataDir 'bridge.err.log'
-$cfPidFile = Join-Path $dataDir 'cloudflared.pid'
-$cfOutLog = Join-Path $dataDir 'cloudflared.out.log'
-$cfErrLog = Join-Path $dataDir 'cloudflared.err.log'
-
-function Test-PidRunning($pidFile) {
-  if (Test-Path $pidFile) {
-    $pidVal = (Get-Content $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if ($pidVal -match '^\d+$') {
-      $proc = Get-Process -Id ([int]$pidVal) -ErrorAction SilentlyContinue
-      if ($proc) { return [int]$pidVal }
-    }
-    Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
-  }
-  return $null
-}
-
-$existingBridge = Test-PidRunning $bridgePidFile
+. (Join-Path $PSScriptRoot 'instance.ps1')
+Protect-BridgeDataDirectory
+$bridgeEntry = Join-Path $projectRoot 'src\server.mjs'
+$nodeExe = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$existingBridge = Get-BridgeInstance 'bridge'
+$existingCf = Get-BridgeInstance 'cloudflared'
 if ($existingBridge) {
-  Write-Host "mcp-cloud-bridge already running (PID $existingBridge)"
+  Write-Host "Local bridge already running (PID $($existingBridge.Id))"
 } else {
-  $p = Start-Process -FilePath node `
-    -ArgumentList '--no-warnings=ExperimentalWarning', 'src/server.mjs' `
+  $p = Start-Process -FilePath $nodeExe `
+    -ArgumentList '--no-warnings=ExperimentalWarning', ('"' + $bridgeEntry + '"') `
     -WorkingDirectory $projectRoot `
-    -RedirectStandardOutput $bridgeOutLog `
-    -RedirectStandardError $bridgeErrLog `
+    -RedirectStandardOutput (Join-Path $dataDir 'bridge.out.log') `
+    -RedirectStandardError (Join-Path $dataDir 'bridge.err.log') `
     -WindowStyle Hidden `
     -PassThru
-  $p.Id | Set-Content $bridgePidFile
   Start-Sleep -Milliseconds 800
-  if (Get-Process -Id $p.Id -ErrorAction SilentlyContinue) {
-    Write-Host "mcp-cloud-bridge started (PID $($p.Id))"
-  } else {
-    throw "mcp-cloud-bridge failed to start. Check $bridgeErrLog"
-  }
+  if ($p.HasExited) { throw 'Bridge failed to start. Check data\bridge.err.log' }
+  Save-BridgeInstance 'bridge' $p $bridgeEntry
+  Write-Host "Local bridge started (PID $($p.Id))"
 }
 
-$existingCf = Test-PidRunning $cfPidFile
 if ($existingCf) {
-  Write-Host "Local cloudflared already running (PID $existingCf)"
+  Write-Host "Local cloudflared already running (PID $($existingCf.Id))"
 } else {
   $c = Start-Process -FilePath $cfExe `
-    -ArgumentList 'tunnel', '--no-autoupdate', '--loglevel', 'warn', '--config', $cfCfg, '--protocol', $Protocol, 'run', $TunnelName `
+    -ArgumentList 'tunnel', '--no-autoupdate', '--loglevel', 'warn', '--config', ('"' + $cfCfg + '"'), '--protocol', $Protocol, 'run', $TunnelName `
     -WorkingDirectory $projectRoot `
-    -RedirectStandardOutput $cfOutLog `
-    -RedirectStandardError $cfErrLog `
+    -RedirectStandardOutput (Join-Path $dataDir 'cloudflared.out.log') `
+    -RedirectStandardError (Join-Path $dataDir 'cloudflared.err.log') `
     -WindowStyle Hidden `
     -PassThru
-  $c.Id | Set-Content $cfPidFile
   Start-Sleep -Seconds 2
-  if (Get-Process -Id $c.Id -ErrorAction SilentlyContinue) {
-    Write-Host "Local cloudflared tunnel started (PID $($c.Id), protocol=$Protocol, tunnel=$TunnelName)"
-  } else {
-    throw "Local cloudflared failed to start. Check $cfErrLog"
-  }
+  if ($c.HasExited) { throw 'Local cloudflared failed to start. Check data\cloudflared.err.log' }
+  Save-BridgeInstance 'cloudflared' $c $cfCfg
+  Write-Host "Local cloudflared started (PID $($c.Id), protocol=$Protocol, tunnel=$TunnelName)"
 }

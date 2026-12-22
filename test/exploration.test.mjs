@@ -227,3 +227,127 @@ test('patch enforces write permissions, subdirectory, sensitive-file rules and t
   await assert.rejects(f.call('apply_patch', { files }), /cumulative/);
   assert.equal(f.read('src/a.txt'), a);
 });
+
+function makeWorker(f, subject = f.task) {
+  f.config.enabledProviders = new Set([subject.provider]);
+  const rpc = createHandler({ store: f.store, config: f.config });
+  return async (name, args = {}) => {
+    const auth = { task_id: subject.taskId, submit_token: subject.submitToken };
+    const r = await rpc({
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { ...auth, ...args } },
+    }, { provider: subject.provider });
+    assert.equal(r.error, undefined);
+    const data = JSON.parse(r.result.content[0].text);
+    if (r.result.isError) throw Error(data.error);
+    return { ...data, blocks: r.result.content.length };
+  };
+}
+
+test('delete follows current task-owned versions and rejects external saves, replacements and stale names', async (t) => {
+  const f = fixture(t), call = makeWorker(f);
+  await call('get_local_task');
+  const p = { rel_path: 'src/example.txt' };
+  const create = () => call('workspace_write_file', { ...p, content: 'draft' });
+  const remove = () => call('workspace_delete_file', p);
+  const edit = () => call('workspace_edit_file', { ...p, old_text: 'draft', new_text: 'review' });
+  await create();
+  await edit();
+  await call('workspace_apply_patch', { files: [
+    { ...p, expected_sha256: hash('review'), edits: [{ old_text: 'review', new_text: 'final' }] },
+  ] });
+  assert.ok((await remove()).deleted);
+  f.write(p.rel_path, 'final');
+  await assert.rejects(remove(), /denied/i);
+  const file = path.join(f.workspace, p.rel_path);
+  fs.unlinkSync(file);
+  await create();
+  f.write(p.rel_path, 'draft editor');
+  await assert.rejects(remove(), /changed|denied/i);
+  assert.equal(f.read(p.rel_path), 'draft editor');
+  await edit();
+  await assert.rejects(remove(), /denied/i);
+  fs.unlinkSync(file);
+  await create();
+  f.write('src/new.txt', 'draft');
+  fs.renameSync(path.join(f.workspace, 'src/new.txt'), file);
+  await assert.rejects(remove(), /changed|denied/i);
+  assert.equal(f.read(p.rel_path), 'draft');
+  const media = { rel_path: 'src/media.png', data_base64: 'YQ==' };
+  await call('workspace_write_media', media);
+  await call('workspace_write_media', { ...media, overwrite: true, data_base64: 'Yg==' });
+  assert.ok((await call('workspace_delete_file', { rel_path: media.rel_path })).deleted);
+});
+
+test('targeted edit rejects legacy encodings and oversized inputs without altering bytes', async (t) => {
+  const f = fixture(t), call = makeWorker(f);
+  await call('get_local_task');
+  const p = 'src/legacy.txt';
+  const edit = () => call('workspace_edit_file', { rel_path: p, old_text: 'old', new_text: 'n' });
+  const before = Buffer.from('d6d0cec4206f6c64', 'hex');
+  f.write(p, before);
+  await assert.rejects(edit(), /UTF-8/);
+  assert.deepEqual(fs.readFileSync(path.join(f.workspace, p)), before);
+  f.write(p, 'old');
+  f.config.writeLimits = { maxFileBytes: 2 };
+  await assert.rejects(edit(), /limit/);
+  assert.equal(f.read(p), 'old');
+});
+
+test('edit and media overwrite preserve original Unix modes', { skip: process.platform === 'win32' }, async (t) => {
+  const f = fixture(t), call = makeWorker(f);
+  await call('get_local_task');
+  for (const [name, mode] of [['a.txt', 0o600], ['b.txt', 0o755], ['c.png', 0o640]]) {
+    const rel_path = 'src/' + name;
+    const file = path.join(f.workspace, rel_path);
+    f.write(rel_path, 'old');
+    fs.chmodSync(file, mode);
+    if (name === 'c.png') await call('workspace_write_media', { rel_path, data_base64: 'Yg==', overwrite: true });
+    else await call('workspace_edit_file', { rel_path, old_text: 'old', new_text: 'new' });
+    assert.equal(fs.statSync(file).mode & 0o777, mode);
+  }
+});
+
+test('claim rejects changed path attachment bytes and requests a new dispatch', async (t) => {
+  const f = fixture(t);
+  f.write('image.png', 'v2');
+  const task = f.store.createTask({
+    workspace: f.workspace, prompt: 'media', requiredModel: 'test', requiredEffort: 'test',
+    attachments: [{ source: 'workspace', rel_path: 'image.png', filename: 'image.png', sha256: hash('v1') }],
+  });
+  const call = makeWorker(f, task);
+  const denied = await call('get_local_task');
+  assert.equal(denied.blocks, 1);
+  assert.match(denied.attachments[0].error, /changed/i);
+  f.write('image.png', 'v1');
+  assert.equal((await call('get_local_task')).blocks, 2);
+});
+
+test('long UTF-8 lines can be paged without splitting code points or omitting search hits', async (t) => {
+  const f = fixture(t);
+  const prefix = '界🙂'.repeat(43000);
+  const line = prefix + 'needle';
+  f.write('long.txt', line + '\r\nlast');
+  const hit = workspaceSearch(f.workspace, { query: 'NEEDLE' }, f.config).matches[0];
+  assert.ok(hit.text.includes('needle'));
+  assert.equal(hit.column, prefix.length + 1);
+  assert.equal(hit.byteOffset, Buffer.byteLength(prefix));
+  const call = makeWorker(f);
+  await call('get_local_task');
+  const query = { rel_path: 'long.txt', start_line: 1, end_line: 1 };
+  const first = await call('workspace_read_file', query);
+  assert.equal(first.nextStartLine, 1);
+  assert.ok(first.nextStartByte > 0);
+  const { files: [rest] } = await call('workspace_read_files', { files: [{ ...query, start_byte: first.nextStartByte }] });
+  assert.equal(first.content.slice(3) + rest.content.slice(3), line);
+  assert.equal(rest.nextStartLine, 2);
+  const direct = await call('workspace_read_file', { ...query, start_byte: hit.byteOffset });
+  assert.equal(direct.content, '1: needle');
+  await assert.rejects(call('workspace_read_file', { ...query, start_byte: 1 }), /UTF-8/);
+  f.config.readOnlyLimits = { maxFileBytes: 144 };
+  const exact = '$[123]';
+  f.write('small.txt', 'x'.repeat(500) + exact + 'z'.repeat(400));
+  const small = workspaceSearch(f.workspace, { query: exact }, f.config).matches[0];
+  assert.equal(small.column, 501);
+  assert.ok(small.text.includes(exact));
+  assert.ok(Buffer.byteLength(JSON.stringify(small)) <= 144);
+});

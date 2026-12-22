@@ -1,3 +1,4 @@
+import { localVersions, remoteVersions, version } from './protocol.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -63,6 +64,17 @@ function sendStealthNotFound(res, isTls = false) {
 }
 
 async function dispatchMcpHttp(req, res, rpcHandler, context = {}, isTls = false) {
+  // Both endpoints serve authenticated machine clients, never browser origins.
+  if (req.headers.origin !== undefined) {
+    sendJson(res, 403, { error: 'Browser origins are not accepted.' }, {}, isTls);
+    return;
+  }
+  const protocol = req.headers['mcp-protocol-version'];
+  const supported = context.provider ? remoteVersions : localVersions;
+  if (protocol !== undefined && !supported.includes(protocol)) {
+    sendJson(res, 400, { error: 'Unsupported MCP-Protocol-Version.' }, {}, isTls);
+    return;
+  }
   if (req.method === 'DELETE') {
     context.log?.(`MCP DELETE ip=${context.clientIp || 'local'} -> 204`);
     res.writeHead(204);
@@ -336,7 +348,7 @@ if (isMain) {
     const remoteLocal = `${addrs.remoteProtocol}://${addrs.remote.address}:${addrs.remote.port}`;
     const enabled = [...config.enabledProviders.keys()];
     console.error('================================================================');
-    console.error('mcp-cloud-bridge v1.2.0 started (dual authenticated loopback listeners)');
+    console.error(`mcp-cloud-bridge v${version} started (dual authenticated loopback listeners)`);
     console.error(`  Config file : ${config.configPath}${config.createdConfigFile ? ' (created)' : ''}`);
     console.error(`  SQLite DB   : ${config.resolvedDbPath}`);
     console.error(`  Local Port  : ${localUrl}  (loopback-only, never tunneled)`);

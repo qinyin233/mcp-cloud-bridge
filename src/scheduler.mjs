@@ -73,13 +73,42 @@ export function createScheduler({ store, config, push, log }) {
   const inflight = new Map(),
     waiters = new Set(),
     closing = new Map();
-  let stopped = false;
+  let stopped = false, expiryTimer;
+  const ttl = config.unclaimedTaskTimeoutSeconds ?? 1800;
+  if (!Number.isInteger(ttl) || ttl < 0 || ttl > 604800) {
+    throw new Error('unclaimedTaskTimeoutSeconds must be an integer from 0 to 604800.');
+  }
   const db = store.db;
   const reason = db.prepare('UPDATE task_queue SET reason=? WHERE task_id=? AND reason IS NOT ?');
   const reserve = db.prepare(
     "UPDATE task_queue SET state='sending',reason=NULL WHERE task_id=? AND state='waiting'",
   );
-  const ready = db.prepare("UPDATE task_queue SET state='ready' WHERE task_id=? AND state='sending'");
+  const ready = db.prepare("UPDATE task_queue SET state='ready', admitted_ms=? WHERE task_id=? AND state='sending'");
+  const renew = id => db.prepare("UPDATE task_queue SET admitted_ms=? WHERE task_id=? AND state='ready'").run(Date.now(), id);
+  const clearTimer = () => clearInterval(expiryTimer);
+
+  function expireUnclaimed() {
+    if (stopped || !ttl) return;
+    const stale = db.prepare(`SELECT task_id FROM task_queue JOIN tasks USING(task_id)
+      WHERE state='ready' AND admitted_ms<=? AND status IN ('queued','dispatched')`).all(Date.now()-ttl*1000);
+    for (const {task_id:id} of stale) {
+      if (inflight.has(id) || controlState(store,id).paused) continue;
+      const reason = 'Task was not claimed within ' + ttl + ' seconds of delivery attempt.';
+      const result = store.cancelTask(id, reason);
+      if (result.ok) appendEvent(store,id,'cancelled',{reason});
+    }
+    if (stale.length) pump();
+  }
+  async function redeliver(task) {
+    const id = task.taskId;
+    if (inflight.has(id)) throw Error('Delivery already in progress.');
+    const request = push(task).finally(() => {
+      inflight.delete(id);
+      if (db.isOpen !== false) renew(id);
+    });
+    inflight.set(id,request);
+    return request;
+  }
   function notify(id) {
     for (const w of [...waiters]) if (w.ids.has(id)) w.check();
   }
@@ -168,7 +197,7 @@ export function createScheduler({ store, config, push, log }) {
         })
         .finally(() => {
           inflight.delete(id);
-          if (db.isOpen !== false) ready.run(id);
+          if (db.isOpen !== false) ready.run(Date.now(),id);
         });
       inflight.set(id, request);
       sends.set(id, request);
@@ -182,7 +211,16 @@ export function createScheduler({ store, config, push, log }) {
       EXISTS (SELECT 1 FROM tasks t WHERE t.task_id=task_queue.task_id AND t.status='queued') AND
       NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.task_id=task_queue.task_id AND d.ok=1)
       THEN 'waiting' ELSE 'ready' END WHERE state='sending'`);
+    // Old databases get a full grace period on the first upgraded start.
+    db.prepare("UPDATE task_queue SET admitted_ms=? WHERE state='ready' AND admitted_ms IS NULL").run(Date.now());
+    expireUnclaimed();
     pump();
+    if (ttl && !expiryTimer) {
+      expiryTimer = setInterval(() => {
+        try { expireUnclaimed(); } catch (err) { log?.('Queue expiry: ' + err.message); }
+      }, Math.min(30000, ttl * 1000));
+      expiryTimer.unref();
+    }
   }
   function lock(task) {
     closing.set(task.taskId, {
@@ -247,6 +285,7 @@ export function createScheduler({ store, config, push, log }) {
   }
   async function stop() {
     stopped = true;
+    clearTimer();
     for (const w of [...waiters]) w.check(true);
     await Promise.allSettled(inflight.values());
   }
@@ -258,6 +297,12 @@ export function createScheduler({ store, config, push, log }) {
     notify,
     lock,
     release,
+    renew,
+    redeliver,
+    clearTimer,
+    claimDeadline(ms) {
+      return ttl && ms ? new Date(ms + ttl*1000).toISOString() : null;
+    },
     canRedeliver(id) {
       return (
         !inflight.has(id) && !db.prepare("SELECT 1 FROM task_queue WHERE task_id=? AND state='waiting'").get(id)

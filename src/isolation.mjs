@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { hasActiveCommands } from './exec.mjs';
 import { utf8Prefix } from './text-scan.mjs';
+import { currentStamp, loadVersion } from './workspace-version.mjs';
 import {
   atomicWriteBuffer,
   isPathInside,
@@ -81,7 +82,25 @@ function init(store) {
 function lookup(store, id, full = false) {
   init(store);
   const cols = full ? '*' : 'mode,workspace,source AS source_workspace,state,files,bytes,skipped';
-  return store.db.prepare('SELECT ' + cols + ' FROM task_isolation WHERE task_id=?').get(id) ?? null;
+  const row = store.db.prepare('SELECT ' + cols + ' FROM task_isolation WHERE task_id=?').get(id) ?? null;
+  if (full && row && row.state !== 'cleaned') {
+    const saved = JSON.parse(row.manifest);
+    // Earlier versions kept only the initial hashes. Replay successful merges once
+    // when loading a legacy copy, then store the new baseline on the next merge.
+    if (Array.isArray(saved)) {
+      row.baseline = new Map(saved.map(([name, hash]) => [name, { hash }]));
+      const history = store.db.prepare('SELECT changes FROM isolation_merges WHERE task_id=? ORDER BY rowid');
+      for (const { changes } of history.iterate(id)) advance(row.baseline, JSON.parse(changes));
+    } else row.baseline = new Map(saved.entries);
+  }
+  return row;
+}
+
+function advance(baseline, files) {
+  for (const file of files) {
+    if (file.sha256 == null) baseline.delete(file.path);
+    else baseline.set(file.path, { hash: file.sha256, mode: file.mode });
+  }
 }
 
 export function isolationInfo(store, taskId) {
@@ -195,31 +214,18 @@ function removeCopy(row, config) {
 }
 
 // Keep source bytes out of SQLite. Read bounded regular files only.
-function load(file) {
-  const s = stat(file);
-  if (!s) return null;
-  if (!s.isFile() || s.nlink !== 1 || s.size > limit.file)
+function load(file, info = stat(file)) {
+  if (!info) return null;
+  if (!info.isFile() || info.nlink !== 1 || info.size > limit.file)
     throw Error('Isolation requires single-link regular files up to 16 MiB.');
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-  try {
-    const b = fs.fstatSync(fd);
-    if (b.ino !== s.ino || b.dev !== s.dev || !b.isFile() || b.nlink !== 1 || b.size !== s.size)
-      throw Error('File changed during isolation.');
-    const data = Buffer.alloc(s.size);
-    for (let i = 0; i < data.length; ) {
-      const n = fs.readSync(fd, data, i, data.length - i, i);
-      if (!n) throw Error('Short read during isolation.');
-      i += n;
-    }
-    if (fs.fstatSync(fd).size !== data.length) throw Error('File changed during isolation.');
-    return { data, mode: s.mode & 0o777, hash: digest(data) };
-  } finally {
-    fs.closeSync(fd);
-  }
+  const { data, mode, sha256, stamp } = loadVersion(
+    { targetPath: file, relPosix: path.basename(file), existed: true }, null, limit.file, false,
+  );
+  return { data, mode: process.platform === 'win32' ? null : mode, hash: sha256, stamp };
 }
 
 function scan(root, config, destination = null, gitWorktree = false) {
-  const hashes = new Map();
+  const versions = new Map();
   let bytes = 0,
     visited = 0,
     skipped = 0;
@@ -259,15 +265,18 @@ function scan(root, config, destination = null, gitWorktree = false) {
       }
       bytes += info.size;
       if (bytes > limit.bytes) throw Error('Isolation exceeds 128 MiB.');
-      const current = load(file);
+      const current = load(file, info);
       if (!current || current.data.length !== info.size) throw Error('File changed during isolation.');
-      hashes.set(rel, current.hash);
-      if (destination)
-        fs.writeFileSync(path.join(destination, rel), current.data, { flag: 'wx', mode: current.mode });
+      versions.set(rel, { hash: current.hash, mode: current.mode });
+      if (destination) {
+        const target = path.join(destination, rel);
+        fs.writeFileSync(target, current.data, { flag: 'wx', mode: 0o600 });
+        if (current.mode != null) fs.chmodSync(target, current.mode);
+      }
     }
   }
   walk(root, '', 0);
-  return { hashes, bytes, skipped };
+  return { versions, bytes, skipped };
 }
 
 export function prepareIsolation({ store, config, taskId, workspace, mode = 'auto', writeSubdir = null }) {
@@ -299,7 +308,7 @@ export function prepareIsolation({ store, config, taskId, workspace, mode = 'aut
       row.mode = 'git';
       git(copy, 'read-tree', 'HEAD');
     }
-    const { hashes, bytes, skipped } = scan(source, config, copy);
+    const { versions, bytes, skipped } = scan(source, config, copy);
     register(store, config, copy);
     validateWorkspaceRoot(copy, config);
     store.db
@@ -314,8 +323,8 @@ export function prepareIsolation({ store, config, taskId, workspace, mode = 'aut
         row.source_id,
         row.tree_id,
         row.git_marker,
-        JSON.stringify([...hashes]),
-        hashes.size,
+        JSON.stringify({ entries: [...versions] }),
+        versions.size,
         bytes,
         skipped,
       );
@@ -386,21 +395,34 @@ function preview(rel, from, to, budget) {
 
 function review(row, task, config, includeDiff) {
   assertRoots(row, config);
-  const original = new Map(JSON.parse(row.manifest));
-  const { hashes, skipped } = scan(row.workspace, config, null, row.mode === 'git');
-  const changes = [...new Set([...original.keys(), ...hashes.keys()])]
-    .filter((p) => original.get(p) !== hashes.get(p))
+  const original = row.baseline;
+  const { versions, skipped } = scan(row.workspace, config, null, row.mode === 'git');
+  const changes = [...new Set([...original.keys(), ...versions.keys()])]
+    .filter((p) => {
+      const base = original.get(p), desired = versions.get(p);
+      if (base?.hash !== desired?.hash) return true;
+      if (base.mode !== undefined) return base.mode !== desired.mode;
+      if (process.platform === 'win32') return false;
+      // Legacy manifests cannot authorize a permission change without a known base.
+      try {
+        const { targetPath } = resolveSafeWriteTarget(row.source, p, {}, config);
+        return (fs.lstatSync(targetPath).mode & 0o777) !== desired.mode;
+      } catch {
+        return true;
+      }
+    })
     .sort();
   if (changes.length > limit.changes) throw Error('More than 500 changed files. Reduce changes before review.');
   const budget = Math.floor((config.readOnlyLimits?.maxFileBytes || 262144) / Math.max(1, changes.length));
   const files = changes.map((rel) => {
-    const base = original.get(rel) ?? null,
-      desired = hashes.get(rel) ?? null;
+    const base = original.get(rel), desired = versions.get(rel);
     const result = {
       path: rel,
       action: !base ? 'add' : !desired ? 'delete' : 'edit',
-      base_sha256: base,
-      sha256: desired,
+      base_sha256: base?.hash ?? null,
+      base_mode: base?.mode ?? null,
+      sha256: desired?.hash ?? null,
+      mode: desired?.mode ?? null,
     };
     let origin, copy;
     try {
@@ -409,22 +431,26 @@ function review(row, task, config, includeDiff) {
     } catch {
       return { ...result, conflict: true, reason: 'Unsafe, unreadable, oversized or outside write_subdir.' };
     }
-    if ((copy.hash ?? null) !== desired) throw Error('Isolated file changed. Review again.');
-    const current = origin.hash ?? null;
+    if (copy.hash !== desired?.hash || copy.mode !== desired?.mode) throw Error('Isolated file changed. Review again.');
+    const applied = origin.hash === copy.hash && origin.mode === copy.mode;
+    const unchanged = origin.hash === base?.hash &&
+      (!base || (base.mode === undefined ? (!desired || origin.mode === copy.mode) : origin.mode === base.mode));
     return {
       ...result,
-      origin_sha256: current,
+      origin_sha256: origin.hash ?? null,
+      origin_mode: origin.mode ?? null,
       bytes: copy.data?.length ?? 0,
-      already_applied: current === desired,
-      conflict: current !== base && current !== desired,
+      already_applied: applied,
+      conflict: !unchanged && !applied,
       ...(includeDiff ? preview(rel, origin.data, copy.data, budget) : {}),
     };
   });
   const reviewId = digest(
     JSON.stringify([
       task.taskId,
+      digest(row.manifest),
       skipped,
-      files.map((f) => [f.path, f.base_sha256, f.origin_sha256, f.sha256, f.conflict]),
+      files.map((f) => [f.path, f.base_sha256, f.base_mode, f.origin_sha256, f.origin_mode, f.sha256, f.mode, f.conflict]),
     ]),
   );
   return {
@@ -487,17 +513,22 @@ function merge(reviewed, args, row, task, store, config) {
     for (const f of files) {
       const copy = version(row.workspace, f.path, task, config);
       const before = version(row.source, f.path, task, config);
-      if ((copy.hash ?? null) !== f.sha256 || (before.hash ?? null) !== f.origin_sha256)
+      if ((copy.hash ?? null) !== f.sha256 || (before.hash ?? null) !== f.origin_sha256 ||
+          (copy.mode ?? null) !== f.mode || (before.mode ?? null) !== f.origin_mode)
         throw Error('File changed during merge. Review again.');
       total += before.data?.length ?? 0;
       if (total > limit.bytes) throw Error('Merge rollback budget exceeded.');
-      if (!copy.data) fs.unlinkSync(before.file);
-      else atomicWriteBuffer(before.file, row.source, copy.data, before.mode ?? 0o644);
+      if (!copy.data) {
+        if (currentStamp(before.file) !== before.stamp) throw Error('File changed before deletion.');
+        fs.unlinkSync(before.file);
+      } else atomicWriteBuffer(before.file, row.source, copy.data, copy.mode, before.stamp ?? null);
       done.push({ before, f });
     }
-    if (reviewed.remaining === done.length) {
-      store.db.prepare("UPDATE task_isolation SET state='merged' WHERE task_id=?").run(task.taskId);
-    }
+    advance(row.baseline, reviewed.files.filter((f) => !selected || selected.has(f.path)));
+    store.db.prepare('UPDATE task_isolation SET state=?, manifest=? WHERE task_id=?').run(
+      reviewed.remaining === done.length ? 'merged' : 'ready',
+      JSON.stringify({ entries: [...row.baseline] }), task.taskId,
+    );
     if (done.length)
       store.db
         .prepare('INSERT INTO isolation_merges(task_id,review_id,changes,created_at) VALUES(?,?,?,?)')
@@ -508,9 +539,13 @@ function merge(reviewed, args, row, task, store, config) {
     for (const { before, f } of done.reverse()) {
       try {
         const current = version(row.source, f.path, task, config);
-        if ((current.hash ?? null) !== f.sha256) throw Error('Modified during rollback.');
-        if (before.data) atomicWriteBuffer(before.file, row.source, before.data, before.mode);
-        else fs.unlinkSync(before.file);
+        if ((current.hash ?? null) !== f.sha256 || (current.mode ?? null) !== f.mode)
+          throw Error('Modified during rollback.');
+        if (before.data) atomicWriteBuffer(before.file, row.source, before.data, before.mode, current.stamp ?? null);
+        else {
+          if (currentStamp(before.file) !== current.stamp) throw Error('Modified during rollback.');
+          fs.unlinkSync(before.file);
+        }
       } catch {
         failed.push(f.path);
       }

@@ -1,15 +1,15 @@
 #!/usr/bin/env sh
 set -eu
-
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 PROJECT_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
 DATA_DIR="$PROJECT_ROOT/data"
+. "$SCRIPT_DIR/instance.sh"
 
-for NAME in bridge cloudflared; do
-  PID_FILE="$DATA_DIR/$NAME.pid"
-  if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
-    echo "$NAME: RUNNING (PID $(cat "$PID_FILE"))"
-  else
-    echo "$NAME: STOPPED"
-  fi
+for name in bridge cloudflared; do
+  instance_state "$name"
+  case "$STATE" in
+    running) echo "$name RUNNING (PID $PID)" ;;
+    unverified) echo "$name UNVERIFIED. Check instance identity." ;;
+    *) echo "$name STOPPED" ;;
+  esac
 done

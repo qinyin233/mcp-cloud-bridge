@@ -3,7 +3,7 @@ import net from 'node:net';
 // A block rule with "not in A" followed by "not in B" rejects both sets.
 // Instead divide the source IP space itself into two disjoint partitions.
 export function partition(ranges) {
-  const addresses = ranges.map((cidr) => cidr.replace(/\/32$/, ''));
+  const addresses = ranges.map((cidr) => (net.isIPv4(cidr.split('/')[0]) ? cidr.replace(/\/32$/, '') : cidr));
   if (addresses.join(' ').length <= 3600) return [{ addresses }];
   if (ranges.some((cidr) => !net.isIPv4(cidr.split('/')[0]) || Number(cidr.split('/')[1]) < 8)) {
     throw new Error('Cannot partition this feed at /8 boundaries. Use a Cloudflare account IP list.');

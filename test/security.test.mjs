@@ -491,3 +491,113 @@ test('events/subscribe and delivery enforce per-provider webhook allowlist and l
   const deniedEvents = audit.security_events.filter((e) => (e.eventType || e.event_type) === 'webhook_denied');
   assert.ok(deniedEvents.length >= 4, `Expected >= 4 webhook_denied audit entries, got ${deniedEvents.length}`);
 });
+
+test('HTTP rejects unknown protocol versions, invalid origins and false read-only claims', async t => {
+  const {remote, localCall, headers} = await setup(t);
+  const provider = 'provider_a';
+  const version = {'MCP-Protocol-Version':'1999-01-01'};
+  assert.equal((await localCall(ping, {...headers,...version})).status, 400);
+  assert.equal((await remote(provider,ping,undefined,version)).status, 400);
+  assert.equal((await remote(provider,ping,undefined,{Origin:'https://untrusted.invalid'})).status,403);
+  assert.equal((await remote(provider,ping,undefined,{'MCP-Protocol-Version':'2025-11-25'})).status,200);
+  assert.equal((await localCall(ping, {...headers,'MCP-Protocol-Version':'2026-07-28'})).status,400);
+  const list = await remote(provider,{...ping,method:'tools/list'});
+  assert.equal(list.rpc.result.tools.find(x=>x.name==='get_local_task').annotations.readOnlyHint,false);
+});
+
+test('default provider must be enabled and empty workspace roots never grant access', async t => {
+  assert.throws(() => createBridgeServer({...opts,defaultProvider:'provider_b',
+    providers:{...opts.providers,provider_b:{...opts.providers.provider_b,enabled:false}}}), /defaultProvider/);
+  assert.throws(() => createBridgeServer({...opts,allowedWorkspaceRoots:'wrong'}), /allowedWorkspaceRoots/);
+  const {tool} = await setup(t);
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'empty-roots-'));
+  t.after(()=>fs.rmdirSync(dir));
+  const send=(args)=>tool('local','bridge_dispatch',{prompt:'fixture',...args});
+  assert.ok((await send({workspace:dir})).denied);
+  assert.ok((await send({})).task_id);
+});
+
+test('webhook DNS must supply a usable pinned address', async () => {
+  for(const records of [[], [{address:'invalid'}], [null]]) {
+    await assert.rejects(assertPublicCallbackResolution('https://hooks.example.com/',{lookupFn:async()=>records}), /address/);
+  }
+  const records=await assertPublicCallbackResolution('https://hooks.example.com/',{
+    lookupFn:async()=>[{address:'203.0.113.5',family:4}]
+  });
+  assert.deepEqual(records,[{address:'203.0.113.5',family:4}]);
+});
+
+test('webhook budgets cover DNS and bound challenge bytes, errors do not persist response text', async t => {
+  const secret='whsec_'+randomBytes(32).toString('base64');
+  const slow=await deliverWebhookEvent({subscription:{id:'s',secret,callbackUrl:'https://hooks.example.com/'},
+    eventName:'test',data:{},timeoutMs:25,maxRetries:1,lookupFn:async()=>{
+      await new Promise(r=>setTimeout(r,100));
+      throw Error('late DNS');
+    }});
+  assert.match(slow.error,/timeout/i);
+  const server=http.createServer((req,res)=>{
+    req.resume();
+    if(req.url==='/limit')res.end('x'.repeat(80000));
+    else {res.writeHead(400);res.end('private-response-data');}
+  });
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  t.after(()=>new Promise(r=>server.close(r)));
+  const base='http://127.0.0.1:'+server.address().port;
+  await assert.rejects(verifyWebhookChallenge({callbackUrl:base+'/limit',subscriptionId:'s',secret,allowLocalWebhook:true}),/limit|large/i);
+  const failed=await deliverWebhookEvent({subscription:{id:'s',secret,callbackUrl:base+'/err'},
+    eventName:'test',data:{},allowLocalWebhook:true,maxRetries:1});
+  assert.equal(failed.httpStatus,400);
+  assert.doesNotMatch(failed.error,/private-response-data/);
+});
+
+test('IP budgets bound memory and evict expired keys without forgetting a live ban', async t => {
+  const {bridge} = await setup(t);
+  const g=bridge.guard;
+  g.cfg.maxTrackedIps=2;
+  g.cfg.authFailThreshold=1;
+  const p='provider_a';
+  const visit=addr=>g.checkPreAuth({socket:{remoteAddress:'127.0.0.1'},headers:{host,'cf-connecting-ip':addr}});
+  g.recordAuthFailure(ip[p]);
+  assert.equal(visit(ip[p]).allowed,false);
+  const second='198.51.100.15';
+  assert.equal(visit(second).allowed,true);
+  assert.equal(visit('198.51.100.16').allowed,true);
+  assert.equal(visit('198.51.100.17').allowed,false);
+  g.rateBuckets.set(second,[Date.now()-70000]);
+  g.sweep(Date.now());
+  assert.equal(visit('198.51.100.17').allowed,true);
+  assert.equal(visit(ip[p]).allowed,false);
+  g.sweep(Date.now()+86400000);
+  assert.equal(g.authFailures.size+g.rateBuckets.size,0);
+});
+
+test('a duplicate wake cannot acquire another worker claim or its pending notes', async t => {
+  const {tool}=await setup(t);
+  const p='provider_a';
+  const {task_id}=await tool('local','bridge_dispatch',{provider:p,prompt:'single worker'});
+  const claim_id=key();
+  const read=(args={})=>tool(p,'get_local_task',{task_id,...args});
+  const first=await read({claim_id});
+  assert.ok(first.submit_token);
+  await tool('local','bridge_steer',{task_id,message:'note'});
+  for(const args of [{},{claim_id:key()},{submit_token:key()}]){
+    const rejected=await read(args);
+    assert.ok(rejected.denied && !rejected.task_control && !rejected.submit_token);
+  }
+  assert.equal((await read({claim_id})).submit_token,first.submit_token);
+  assert.ok((await read({submit_token:first.submit_token})).task_control);
+  assert.ok((await tool('local','bridge_redeliver',{task_id})).denied);
+});
+
+test('only top-level local dispatch schemas expose the caller grant', async t => {
+  const {remote,localCall}=await setup(t);
+  const request={...ping,method:'tools/list'};
+  const {tools}=(await localCall(request)).rpc.result;
+  for(const action of ['dispatch','followup','dispatch_group']){
+    const {properties}=tools.find(x=>x.name==='bridge_'+action).inputSchema;
+    assert.deepEqual(properties.caller_mode.enum,['readonly','write','full']);
+    if(action==='dispatch_group') assert.ok(!properties.tasks.items.properties.caller_mode);
+  }
+  const workers=(await remote('provider_a',request)).rpc.result.tools;
+  assert.ok(workers.every(t=>!t.inputSchema?.properties?.caller_mode));
+});

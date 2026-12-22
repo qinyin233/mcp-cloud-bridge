@@ -7,7 +7,18 @@ import { buildCheckpoint, continuationViolation, mergeHandoff, safeCheckpoint } 
 export class BridgeStore {
   constructor(dbPath) {
     if (dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+      if (process.platform !== 'win32') {
+        // Create before opening so SQLite also derives private WAL/SHM modes.
+        const fd = fs.openSync(dbPath, fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600);
+        try {
+          const stat = fs.fstatSync(fd);
+          if (!stat.isFile()) throw Error('Database must be a regular file.');
+          if (stat.mode & 0o077) fs.fchmodSync(fd, 0o600);
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
     }
     this.db = new DatabaseSync(dbPath);
     if (dbPath !== ':memory:') {
@@ -104,6 +115,7 @@ export class BridgeStore {
         created_new INTEGER NOT NULL DEFAULT 0,
         bytes INTEGER NOT NULL DEFAULT 0,
         sha256 TEXT,
+        owned_version TEXT,
         created_at TEXT NOT NULL
       );
 
@@ -160,6 +172,9 @@ export class BridgeStore {
     `);
 
     // Non-destructive column migration for pre-existing DB files
+    const writeCols = this.db.prepare('PRAGMA table_info(workspace_writes)').all();
+    if (!writeCols.some((col) => col.name === 'owned_version'))
+      this.db.exec('ALTER TABLE workspace_writes ADD COLUMN owned_version TEXT');
     const commandCols = this.db.prepare('PRAGMA table_info(workspace_commands)').all().map((c) => c.name);
     if (!commandCols.includes('write_version')) this.db.exec('ALTER TABLE workspace_commands ADD COLUMN write_version TEXT');
     if (!commandCols.includes('start_order')) this.db.exec('ALTER TABLE workspace_commands ADD COLUMN start_order INTEGER');
@@ -171,6 +186,7 @@ export class BridgeStore {
     }
     // Keep the legacy NOT NULL column. An empty value is never a valid token.
     this.db.exec("UPDATE tasks SET submit_token = '' WHERE status IN ('completed','failed','cancelled') AND submit_token <> ''");
+    if (!taskCols.has('claim_hash')) this.db.exec('ALTER TABLE tasks ADD COLUMN claim_hash TEXT');
     if (!taskCols.has('allow_write')) {
       this.db.exec('ALTER TABLE tasks ADD COLUMN allow_write INTEGER NOT NULL DEFAULT 0;');
     }
@@ -221,9 +237,13 @@ export class BridgeStore {
       );
       CREATE INDEX IF NOT EXISTS idx_task_queue_state ON task_queue(state);
     `);
+    if (!this.db.prepare('PRAGMA table_info(task_queue)').all().some(c => c.name === 'admitted_ms')) {
+      this.db.exec('ALTER TABLE task_queue ADD COLUMN admitted_ms INTEGER');
+    }
   }
 
   close() {
+    this.scheduler?.clearTimer();
     for (const set of this.waiters.values()) {
       for (const entry of set) {
         clearTimeout(entry.timer);
@@ -257,12 +277,22 @@ export class BridgeStore {
     }));
   }
 
-  recordWorkspaceWrite({ taskId, action, relPath, createdNew = false, bytes = 0, sha256 = null }) {
+  recordWorkspaceWrite({ taskId, action, relPath, createdNew = false, bytes = 0, sha256 = null, receipt }) {
     const now = new Date().toISOString();
+    // A replacement is still ours only across an unbroken chain of writes.
+    // A deletion, external edit or legacy row with no receipt closes the chain.
+    let owned = null;
+    if (receipt?.after && sha256) {
+      const previous = this.db.prepare(
+        'SELECT owned_version FROM workspace_writes WHERE task_id=? AND rel_path=? ORDER BY id DESC LIMIT 1'
+      ).get(taskId, relPath);
+      if (createdNew ? receipt.before === null : receipt.before && previous?.owned_version === receipt.before)
+        owned = receipt.after;
+    }
     this.db.prepare(`
-      INSERT INTO workspace_writes (task_id, action, rel_path, created_new, bytes, sha256, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(taskId, action, relPath, createdNew ? 1 : 0, bytes, sha256, now);
+      INSERT INTO workspace_writes (task_id, action, rel_path, created_new, bytes, sha256, created_at, owned_version)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(taskId, action, relPath, createdNew ? 1 : 0, bytes, sha256, now, owned);
   }
 
   getWorkspaceWriteStats(taskId) {
@@ -275,11 +305,11 @@ export class BridgeStore {
     };
   }
 
-  getTaskCreatedFilePaths(taskId) {
-    const rows = this.db.prepare(
-      'SELECT DISTINCT rel_path FROM workspace_writes WHERE task_id = ? AND created_new = 1'
-    ).all(taskId);
-    return new Set(rows.map((r) => r.rel_path));
+  getTaskOwnedFile(taskId, relPath) {
+    const row = this.db.prepare(
+      'SELECT owned_version, sha256, bytes FROM workspace_writes WHERE task_id=? AND rel_path=? ORDER BY id DESC LIMIT 1'
+    ).get(taskId, relPath);
+    return row?.owned_version ? row : null;
   }
 
   listWorkspaceWrites({ taskId = null, limit = 100 } = {}) {
@@ -533,7 +563,7 @@ export class BridgeStore {
     const now = new Date().toISOString();
     const info = this.db.prepare(`
       UPDATE tasks
-      SET status = 'cancelled', submit_token = '',
+      SET status = 'cancelled', submit_token = '', claim_hash = NULL,
           error = ?,
           completed_at = ?,
           updated_at = ?
@@ -582,19 +612,30 @@ export class BridgeStore {
     return this.getTask(taskId);
   }
 
-  claimTask(taskId, provider) {
+  claimTask(taskId, provider, { claim_id, submit_token } = {}) {
+    if (claim_id !== undefined && (typeof claim_id !== 'string' || !/^[a-zA-Z0-9_-]{16,128}$/.test(claim_id))) {
+      return null;
+    }
+    const hash = claim_id ? crypto.createHash('sha256').update(claim_id).digest('hex') : null;
     const now = new Date().toISOString();
-    this.db.prepare(`
-      UPDATE tasks SET status = 'claimed', claimed_at = COALESCE(claimed_at, ?), updated_at = ?
-      WHERE task_id = ? AND provider = ? AND status IN ('queued','dispatched')
-        AND NOT EXISTS (SELECT 1 FROM task_queue q WHERE q.task_id = tasks.task_id AND q.state='waiting')
-    `).run(now, now, taskId, provider);
-    // Only the owner can retry an active claim.
     const row = this.db.prepare(`
-      SELECT * FROM tasks WHERE task_id = ? AND provider = ?
-        AND status IN ('claimed','running') AND submit_token <> ''
+      UPDATE tasks SET status='claimed', claimed_at=?, updated_at=?, claim_hash=?
+      WHERE task_id=? AND provider=? AND status IN ('queued','dispatched')
+        AND NOT EXISTS (SELECT 1 FROM task_queue q WHERE q.task_id = tasks.task_id AND q.state='waiting')
+      RETURNING *
+    `).get(now, now, hash, taskId, provider);
+    if (row) return this._formatTask(row);
+
+    // A duplicate event knows the provider and task ID, but not the claimant's retry key.
+    const active = this.db.prepare(`
+      SELECT * FROM tasks WHERE task_id=? AND provider=? AND status IN ('claimed','running') AND submit_token <> ''
     `).get(taskId, provider);
-    return row ? this._formatTask(row) : null;
+    if (!active) return null;
+    if ((hash && active.claim_hash && timingSafeEqualStr(hash, active.claim_hash)) ||
+        (typeof submit_token === 'string' && timingSafeEqualStr(submit_token, active.submit_token))) {
+      return this._formatTask(active);
+    }
+    return null;
   }
 
   updateTaskProgress({ taskId, submitToken, note, actualModel = null, actualEffort = null, subagentName = null, handoff = null }) {
@@ -699,7 +740,7 @@ export class BridgeStore {
     const reusedVal = typeof reusedSubagent === 'boolean' ? (reusedSubagent ? 1 : 0) : null;
     const info = this.db.prepare(`
       UPDATE tasks
-      SET status = ?, submit_token = '',
+      SET status = ?, submit_token = '', claim_hash = NULL,
           raw_result = ?,
           actual_model = ?,
           actual_effort = ?,

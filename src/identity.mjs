@@ -30,6 +30,10 @@ function validateCidrList(list, label) {
 
 export function checkIdentities(config, testEgress) {
   if (!isLoopbackIp(config.host)) throw new Error('The bridge must bind to loopback.');
+  if (config.allowedWorkspaceRoots !== undefined && (!Array.isArray(config.allowedWorkspaceRoots) ||
+      config.allowedWorkspaceRoots.some(root => typeof root !== 'string' || !root.trim()))) {
+    throw new Error('allowedWorkspaceRoots must be an array of non-empty directory paths.');
+  }
   const seen = new Set();
   function register(key, name) {
     if (typeof key !== 'string' || !/^[a-f0-9]{64}$/i.test(key) || seen.has(key)) {
@@ -77,8 +81,8 @@ export function checkIdentities(config, testEgress) {
   }
 
   if (config.defaultProvider) {
-    if (!configuredProviders.includes(config.defaultProvider)) {
-      throw new Error(`defaultProvider "${config.defaultProvider}" is not defined in config.providers.`);
+    if (!enabledProviders.has(config.defaultProvider)) {
+      throw new Error(`defaultProvider "${config.defaultProvider}" is not enabled in config.providers.`);
     }
   } else {
     config.defaultProvider = enabledProviders.keys().next().value;

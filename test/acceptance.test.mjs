@@ -8,7 +8,7 @@ import {
   saveAcceptance,
   acceptanceInfo,
   acceptanceAttempts,
-  acceptanceVersion,
+  beginAcceptanceCheck,
   evaluateSubmission,
 } from '../src/acceptance.mjs';
 import { BridgeStore } from '../src/db.mjs';
@@ -53,9 +53,9 @@ function fixture(t, criteria = base) {
       task,
       args: { ...auth, status: 'completed', raw_result: 'Done', ...overrides },
     });
-  const version = () => acceptanceVersion(store, task, config);
+  const version = (check = command) => beginAcceptanceCheck(store, task, config, check)?.() ?? null;
   const run = (overrides = {}) =>
-    store.recordWorkspaceCommand({ taskId, command, exitCode: 0, writeVersion: version(), ...overrides });
+    store.recordWorkspaceCommand({ taskId, command, exitCode: 0, writeVersion: version(overrides.command), ...overrides });
   const job = (kind, args) => runJobTool('workspace_exec_' + kind, { ...auth, ...args }, { task, store, config });
   return {
     config,
@@ -345,4 +345,75 @@ test('MCP submission requests a repair and accepts verified synchronous rechecks
     history.attempts.map((a) => a.verification_ok),
     [false, true],
   );
+});
+
+test('bind every check to current inputs, including external edits outside required_files and restarts', (t) => {
+  const other = 'node --version';
+  const f = fixture(t, { required_checks: [command, other], max_repair_rounds: 4 });
+  const src = path.join(f.workspace, 'src');
+  fs.mkdirSync(src);
+  const input = path.join(src, 'main.js');
+  fs.writeFileSync(input, 'before');
+  f.run();
+  f.run({ command: other });
+  fs.writeFileSync(input, 'after');
+  f.reopen();
+  const stale = f.submit();
+  assert.equal(stale.verification_ok, false);
+  assert.ok(stale.verification.checks.every((c) => !c.ok));
+  f.run();
+  assert.equal(f.submit().verification_ok, false);
+  f.run({ command: other });
+  assert.equal(f.submit().verification_ok, true);
+  fs.renameSync(input, path.join(src, 'new.js'));
+  assert.equal(f.submit().verification_ok, false);
+});
+
+test('background checks can generate declared files, but later changes invalidate the evidence', async (t) => {
+  const generate = "node -e \"require('node:fs').writeFileSync('result.txt','built')\"";
+  const f = fixture(t, { ...base, required_checks: [generate, command], max_repair_rounds: 3 });
+  for (const [i, check] of [generate, command].entries()) {
+    const { job_id } = await f.job('start', { idempotency_key: 'check-' + i, command: check });
+    assert.equal((await f.job('poll', { job_id, wait_seconds: 20 })).exit_code, 0);
+  }
+  f.reopen();
+  assert.equal(f.submit().verification_ok, true);
+  f.write('changed after check');
+  assert.ok(f.submit().verification.checks.every((c) => !c.ok));
+});
+
+test('active commands also delay an unconditional completion but never block failure', async (t) => {
+  const f = fixture(t, null);
+  const pending = runWorkspaceCommand(f.workspace, { taskId: f.taskId, command }, f.config);
+  assert.equal(f.submit().waiting_for_commands, true);
+  assert.throws(() => f.submit({ submit_token: 'other' }), /unavailable/);
+  assert.deepEqual(f.submit({ status: 'failed' }), { repair: false });
+  await pending;
+  assert.deepEqual(f.submit(), { repair: false });
+  assert.deepEqual(f.attempts(), []);
+});
+
+test('an incomplete traversal never produces valid evidence, even when repeated', (t) => {
+  const f = fixture(t, { required_checks: [command], max_repair_rounds: 3 });
+  const deep = path.join(f.workspace, ...Array(65).fill('d'));
+  fs.mkdirSync(deep, { recursive: true });
+  f.run();
+  assert.match(f.submit().verification.checks[0].reason, /Incomplete snapshot/);
+  fs.rmdirSync(deep);
+  assert.equal(f.submit().verification_ok, false);
+  f.run();
+  assert.equal(f.submit().verification_ok, true);
+});
+
+test('a generator cannot silently change a different input while producing declared files', (t) => {
+  const f = fixture(t, { ...base, max_repair_rounds: 3 });
+  const input = path.join(f.workspace, 'input.txt');
+  fs.writeFileSync(input, 'v1');
+  const finish = beginAcceptanceCheck(f.store, f.task, f.config, command);
+  fs.writeFileSync(input, 'v2 changed');
+  f.write();
+  f.run({ writeVersion: finish() });
+  assert.equal(f.submit().verification_ok, false);
+  f.run();
+  assert.equal(f.submit().verification_ok, true);
 });

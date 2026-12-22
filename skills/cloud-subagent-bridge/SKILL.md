@@ -3,7 +3,7 @@ name: cloud-subagent-bridge
 description: Delegate deep reasoning, codebase audits, multimodal analysis, or autonomous engineering/testing tasks to a remote cloud AI agent via the local mcp-cloud-bridge MCP server and retrieve its verbatim output.
 ---
 
-# Using Remote Cloud Agents (`mcp-cloud-bridge` v1.2.0)
+# Using Remote Cloud Agents (`mcp-cloud-bridge` v1.2.1)
 
 Use this workflow whenever a local task benefits from delegating to a configured remote cloud AI agent (or multi-provider cloud workers) via `mcp-cloud-bridge`.
 
@@ -11,17 +11,19 @@ Use this workflow whenever a local task benefits from delegating to a configured
 - The local `mcp-cloud-bridge` service must be running (`127.0.0.1:18765/local/mcp` for local clients; `127.0.0.1:18766/<provider>/<secret>/mcp` exposed only through your tunnel/reverse proxy).
 - Call `bridge_subscriptions` if you are unsure whether the target provider currently has an active, non-expired `local_task.created` subscription.
 
-## Least-Privilege Capability Presets (`mode`)
-Autonomously choose the workspace permission tier from task intent using least privilege:
+## Delegate from the current main agent's permissions
 
-| Task Type | `mode` Preset | Equivalent Flags | When to Use |
-|---|---|---|---|
-| **Research / Audit / Review** | `"readonly"` (default) | `allow_write: false, allow_exec: false` | Codebase exploration, root-cause diagnosis, PR/architecture review, multimodal inspection, pure Q&A. |
-| **Scoped Authoring** | `"write"` | `allow_write: true, allow_exec: false` | Writing docs, reports, patches, or scripts without executing shell commands. Set `write_subdir` to confine writes. |
-| **Full Engineering / Build / Test** | `"full"` | `allow_write: true, allow_exec: true` | Greenfield project creation, dependency setup, implementing features/fixes, and running tests/builds via `workspace_run_command`. |
+On every `bridge_dispatch`, `bridge_followup` and `bridge_dispatch_group`, set the top-level `caller_mode` from the main agent's **current** execution permissions. Re-evaluate it when the host changes the sandbox. For a group, use one ceiling and set `mode` on a member only to narrow its grant.
 
-- Explicit `allow_write` and `allow_exec` override `mode`.
-- **Command access** runs as the local bridge user. `write_subdir` applies to file tools and does not sandbox the shell. Grant execution only for trusted tasks in trusted workspaces.
+| Current main agent access | Default for a task with a workspace |
+|---|---|
+| Unsandboxed full access, including Codex `danger-full-access` | `caller_mode="full"` for file reads, writes and local commands, including reviews |
+| Sandbox limited to workspace writes | `caller_mode="write"` for file changes without an unrestricted shell |
+| Read-only or unknown | `caller_mode="readonly"` |
+
+Respect explicit user limits. Pass `mode="readonly"` for a read-only instruction, or `mode="write"` and `write_subdir` for directory-scoped changes. Only delegate a workspace inside the main agent's permitted scope. If the task has no workspace, do not grant local writes or execution. The shell runs as the bridge user. The cloud worker cannot choose or elevate the local grant.
+
+If the client's cached tool schema lacks `caller_mode`, explicitly pass the equivalent effective `mode` on every call (including followups). Use `mode="full"` when unsandboxed and a workspace is selected unless the user limited the task. On a rejected grant, report the restriction and keep the same ceiling.
 
 ## Groups, isolated work and acceptance
 

@@ -102,11 +102,29 @@ export class RemoteSecurityGuard {
   constructor(securityConfig = {}, store = null) {
     this.cfg = securityConfig;
     this.store = store;
+    this.nextSweep = 0;
     this.rateBuckets = new Map(); // ip -> number[] timestamps
     this.authFailures = new Map(); // ip -> { count, windowStartMs, bannedUntilMs }
   }
 
+  get capacity() {
+    const limit = this.cfg.maxTrackedIps;
+    return Number.isSafeInteger(limit) && limit > 0 ? limit : 8192;
+  }
+
+  sweep(now) {
+    const windowMs = Math.max(10000, Number(this.cfg.authFailWindowMs) || 600000);
+    for (const [ip, ts] of this.rateBuckets) {
+      if (!ts.length || now - ts.at(-1) >= 60000) this.rateBuckets.delete(ip);
+    }
+    for (const [ip, rec] of this.authFailures) {
+      if (now >= rec.bannedUntilMs && now - rec.windowStartMs >= windowMs) this.authFailures.delete(ip);
+    }
+    this.nextSweep = now + 10000;
+  }
+
   checkPreAuth(req) {
+    if (Date.now() >= this.nextSweep) this.sweep(Date.now());
     const clientIp = extractClientIp(req, { trustLocalProxy: this.cfg.trustLocalProxy !== false });
     const now = Date.now();
     if (this.cfg.trustLocalProxy === false && (!isLoopbackIp(clientIp) ||
@@ -161,6 +179,11 @@ export class RemoteSecurityGuard {
     // 4. Sliding-window rate limit per IP
     const limitPerMin = Math.max(5, Number(this.cfg.rateLimitPerMinute) || 90);
     const windowMs = 60000;
+    // Do not evict a live ban or rate window to admit a new address.
+    if ((!this.rateBuckets.has(clientIp) && this.rateBuckets.size >= this.capacity) ||
+        (!this.authFailures.has(clientIp) && this.authFailures.size >= this.capacity)) {
+      return { allowed: false, status: 429, clientIp, reason: 'Request capacity exceeded.' };
+    }
     let timestamps = this.rateBuckets.get(clientIp) || [];
     timestamps = timestamps.filter((t) => now - t < windowMs);
     if (timestamps.length >= limitPerMin) {
@@ -186,6 +209,7 @@ export class RemoteSecurityGuard {
     const banMs = Math.max(1, Number(this.cfg.authBanMinutes) || 15) * 60000;
 
     let rec = this.authFailures.get(clientIp);
+    if (!rec && this.authFailures.size >= this.capacity) return null;
     if (!rec || now - rec.windowStartMs > windowMs) {
       rec = { count: 0, windowStartMs: now, bannedUntilMs: 0 };
     }

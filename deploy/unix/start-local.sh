@@ -1,59 +1,49 @@
 #!/usr/bin/env sh
 set -eu
-
+umask 077
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 PROJECT_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
 DATA_DIR="$PROJECT_ROOT/data"
 CF_CFG="$PROJECT_ROOT/cloudflared/config.yml"
 TUNNEL_NAME="${TUNNEL_NAME:-mcp-cloud-bridge}"
 PROTOCOL="${CF_PROTOCOL:-http2}"
-
+. "$SCRIPT_DIR/instance.sh"
 mkdir -p "$DATA_DIR"
+cd "$PROJECT_ROOT"
 
-start_bridge() {
-  if [ -f "$DATA_DIR/bridge.pid" ] && kill -0 "$(cat "$DATA_DIR/bridge.pid")" 2>/dev/null; then
-    echo "mcp-cloud-bridge already running (PID $(cat "$DATA_DIR/bridge.pid"))"
+start_instance() {
+  name=$1
+  delay=$2
+  shift 2
+  require_identity "$name"
+  if [ "$STATE" = running ]; then
+    echo "$name already running (PID $PID)"
     return
   fi
-  (cd "$PROJECT_ROOT" && nohup node --no-warnings=ExperimentalWarning src/server.mjs \
-    >"$DATA_DIR/bridge.out.log" 2>"$DATA_DIR/bridge.err.log" </dev/null & echo $! >"$DATA_DIR/bridge.pid")
-  sleep 1
-  if kill -0 "$(cat "$DATA_DIR/bridge.pid")" 2>/dev/null; then
-    echo "mcp-cloud-bridge started (PID $(cat "$DATA_DIR/bridge.pid"))"
-  else
-    echo "mcp-cloud-bridge failed to start. Check $DATA_DIR/bridge.err.log" >&2
+  nohup "$@" >"$DATA_DIR/$name.out.log" 2>"$DATA_DIR/$name.err.log" </dev/null &
+  child=$!
+  sleep "$delay"
+  if ! signature=$(instance_signature "$name" "$child"); then
+    echo "$name failed to start or identity could not be verified. Check $DATA_DIR/$name.err.log" >&2
     exit 1
   fi
+  printf '%s\n' "$signature" >"$DATA_DIR/$name.instance"
+  printf '%s\n' "$child" >"$DATA_DIR/$name.pid"
+  echo "$name started (PID $child)"
 }
 
-start_cloudflared() {
-  if [ ! -f "$CF_CFG" ]; then
-    echo "Skipping cloudflared: $CF_CFG not found (bridge running locally)."
-    return
-  fi
-  CF_BIN="$PROJECT_ROOT/bin/cloudflared"
-  if [ ! -x "$CF_BIN" ]; then
-    CF_BIN="$(command -v cloudflared || true)"
-  fi
-  if [ -z "$CF_BIN" ]; then
-    echo "cloudflared binary not found in bin/ or PATH." >&2
-    exit 1
-  fi
-  if [ -f "$DATA_DIR/cloudflared.pid" ] && kill -0 "$(cat "$DATA_DIR/cloudflared.pid")" 2>/dev/null; then
-    echo "cloudflared already running (PID $(cat "$DATA_DIR/cloudflared.pid"))"
-    return
-  fi
-  (cd "$PROJECT_ROOT" && nohup "$CF_BIN" tunnel --no-autoupdate --loglevel warn \
-    --config "$CF_CFG" --protocol "$PROTOCOL" run "$TUNNEL_NAME" \
-    >"$DATA_DIR/cloudflared.out.log" 2>"$DATA_DIR/cloudflared.err.log" </dev/null & echo $! >"$DATA_DIR/cloudflared.pid")
-  sleep 2
-  if kill -0 "$(cat "$DATA_DIR/cloudflared.pid")" 2>/dev/null; then
-    echo "cloudflared started (PID $(cat "$DATA_DIR/cloudflared.pid"), tunnel=$TUNNEL_NAME)"
-  else
-    echo "cloudflared failed to start. Check $DATA_DIR/cloudflared.err.log" >&2
-    exit 1
-  fi
-}
-
-start_bridge
-start_cloudflared
+start_instance bridge 1 "$(command -v node)" --no-warnings=ExperimentalWarning "$PROJECT_ROOT/src/server.mjs"
+if [ ! -f "$CF_CFG" ]; then
+  echo "Skipping cloudflared because $CF_CFG was not found."
+  exit 0
+fi
+CF_BIN="$PROJECT_ROOT/bin/cloudflared"
+if [ ! -x "$CF_BIN" ]; then
+  CF_BIN="$(command -v cloudflared || true)"
+fi
+if [ -z "$CF_BIN" ]; then
+  echo "cloudflared binary not found in bin/ or PATH." >&2
+  exit 1
+fi
+start_instance cloudflared 2 "$CF_BIN" tunnel --no-autoupdate --loglevel warn \
+  --config "$CF_CFG" --protocol "$PROTOCOL" run "$TUNNEL_NAME"

@@ -284,17 +284,109 @@ test('merge rolls back all touched files if recording the reviewed change fails'
   assert.equal(review.review_id, a.diff().review_id);
 });
 
-test('nested isolation keeps the source until child cleanup and empty allowlists stay unrestricted', (t) => {
+test('nested isolation keeps the source until child cleanup, then revokes the generated roots', (t) => {
   const f = fixture(t);
-  f.config.allowedWorkspaceRoots = [];
   const a = f.isolate('snapshot');
   const b = f.isolate('snapshot', { workspace: a.workspace, allowWrite: false });
   a.finish();
   b.finish();
-  assert.deepEqual(f.config.allowedWorkspaceRoots, []);
+  assert.deepEqual(f.config.allowedWorkspaceRoots, [f.root, a.workspace, b.workspace]);
   assert.throws(() => a.cleanup(), /child/);
   assert.throws(() => b.merge(), /permission/);
   b.cleanup();
   a.cleanup();
-  assert.deepEqual(f.config.allowedWorkspaceRoots, []);
+  assert.deepEqual(f.config.allowedWorkspaceRoots, [f.root]);
+});
+
+test('partial merge advances only selected paths, survives restart and retains edits reverting to A', (t) => {
+  const f = fixture(t);
+  f.write(f.root, 'a.txt', 'A');
+  f.write(f.root, 'b.txt', 'old');
+  const a = f.isolate('snapshot');
+  f.write(a.workspace, 'a.txt', 'B');
+  f.write(a.workspace, 'b.txt', 'new');
+  a.finish();
+  const first = a.diff();
+  assert.equal(a.merge(first, { paths: ['a.txt'] }).remaining, 1);
+  f.reopen();
+  assert.deepEqual(a.diff().files.map((v) => v.path), ['b.txt']);
+  f.write(a.workspace, 'a.txt', 'C');
+  assert.deepEqual(a.diff().conflicts, []);
+  f.write(a.workspace, 'a.txt', 'A');
+  assert.equal(a.diff().remaining, 2);
+  assert.throws(() => a.cleanup(), /discard_changes/);
+  assert.throws(() => a.merge(first), /stale/);
+  assert.equal(a.merge().remaining, 0);
+  assert.equal(f.read(f.root, 'a.txt'), 'A');
+  assert.equal(f.read(f.root, 'b.txt'), 'new');
+  f.write(a.workspace, 'a.txt', 'B');
+  assert.equal(a.diff().remaining, 1);
+  assert.throws(() => a.cleanup(), /discard_changes/);
+  a.merge();
+  assert.equal(a.diff().remaining, 0);
+  assert.equal(f.read(f.root, 'a.txt'), 'B');
+  a.cleanup();
+});
+
+test('legacy manifests replay merge history without guessing the old permission bits', (t) => {
+  const f = fixture(t);
+  f.write(f.root, 'state.txt', 'A');
+  const copy = f.isolate('snapshot');
+  f.write(copy.workspace, 'state.txt', 'B');
+  copy.finish();
+  const change = copy.diff().files[0];
+  copy.merge();
+  const id = copy.taskId;
+  f.store.db.prepare('UPDATE task_isolation SET manifest=? WHERE task_id=?')
+    .run(JSON.stringify([['state.txt', change.base_sha256]]), id);
+  f.store.db.prepare('UPDATE isolation_merges SET changes=? WHERE task_id=?')
+    .run(JSON.stringify([{ path: 'state.txt', sha256: change.sha256 }]), id);
+  f.reopen();
+  assert.equal(copy.diff().remaining, 0);
+  f.write(copy.workspace, 'state.txt', 'A');
+  assert.throws(() => copy.cleanup(), /discard_changes/);
+  assert.equal(copy.merge().remaining, 0);
+  assert.equal(f.read(f.root, 'state.txt'), 'A');
+  copy.cleanup();
+});
+
+test('legacy write history does not grant deletion rights without a verified file identity', (t) => {
+  const f = fixture(t);
+  const { taskId } = f.task();
+  f.store.db.exec('ALTER TABLE workspace_writes DROP COLUMN owned_version');
+  f.store.db.prepare(
+    "INSERT INTO workspace_writes(task_id,action,rel_path,created_new,bytes,sha256,created_at) VALUES(?,'create','old',1,1,'legacy',?)",
+  ).run(taskId, new Date().toISOString());
+  f.reopen();
+  assert.equal(f.store.getTaskOwnedFile(taskId, 'old'), null);
+  assert.equal(f.store.getWorkspaceWriteStats(taskId).count, 1);
+});
+
+test('review, approval and rollback cover permissions including chmod-only edits', { skip: process.platform === 'win32' }, (t) => {
+  const f = fixture(t);
+  const mode = (dir, name) => fs.statSync(path.join(dir, name)).mode & 0o777;
+  f.write(f.root, 'a', 'existing');
+  fs.chmodSync(path.join(f.root, 'a'), 0o600);
+  const a = f.isolate('snapshot');
+  assert.equal(mode(a.workspace, 'a'), 0o600);
+  a.finish();
+  fs.chmodSync(path.join(a.workspace, 'a'), 0o700);
+  const first = a.diff();
+  assert.equal(first.remaining, 1);
+  assert.equal(first.files[0].mode, 0o700);
+  assert.throws(() => a.cleanup(), /discard_changes/);
+  fs.chmodSync(path.join(a.workspace, 'a'), 0o755);
+  assert.throws(() => a.merge(first), /stale/);
+  f.write(a.workspace, 'b', 'new');
+  fs.chmodSync(path.join(a.workspace, 'b'), 0o755);
+  f.store.db.exec("CREATE TRIGGER stop_merge BEFORE INSERT ON isolation_merges BEGIN SELECT RAISE(ABORT, 'blocked'); END");
+  assert.throws(() => a.merge(), /blocked/);
+  assert.equal(mode(f.root, 'a'), 0o600);
+  assert.ok(!fs.existsSync(path.join(f.root, 'b')));
+  f.store.db.exec('DROP TRIGGER stop_merge');
+  a.merge();
+  assert.equal(mode(f.root, 'a'), 0o755);
+  assert.equal(mode(f.root, 'b'), 0o755);
+  assert.equal(a.diff().remaining, 0);
+  a.cleanup();
 });

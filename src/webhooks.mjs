@@ -1,3 +1,5 @@
+import http from 'node:http';
+import https from 'node:https';
 import crypto from 'node:crypto';
 import dns from 'node:dns';
 import net from 'node:net';
@@ -205,24 +207,78 @@ export async function assertPublicCallbackResolution(
   urlStr,
   { allowLocalWebhook = false, lookupFn = dns.promises.lookup } = {}
 ) {
-  const parsed = new URL(urlStr);
-  const host = parsed.hostname.toLowerCase();
+  const host = new URL(urlStr).hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (allowLocalWebhook && isLoopbackHost(host)) {
-    return;
+    return [{ address: host === 'localhost' ? '127.0.0.1' : host, family: host === '::1' ? 6 : 4 }];
   }
-  if (net.isIP(host.replace(/^\[|\]$/g, '')) !== 0) {
-    if (isPrivateOrLocalHost(host)) {
-      throw createPolicyError(`Callback host "${host}" is not allowed (private/local address).`);
-    }
-    return;
-  }
-  const records = await lookupFn(host, { all: true, verbatim: true });
+  const records = net.isIP(host) ? [host] : await lookupFn(host, { all: true, verbatim: true });
   const list = Array.isArray(records) ? records : records ? [records] : [];
-  for (const rec of list) {
-    const addr = typeof rec === 'string' ? rec : rec?.address;
-    if (addr && isPrivateOrLocalHost(addr)) {
-      throw createPolicyError(`Callback host "${host}" resolved to disallowed private/local address "${addr}".`);
+  if (!list.length) throw createPolicyError('Callback DNS returned no addresses.');
+  return list.map(rec => {
+    const address = typeof rec === 'string' ? rec : rec?.address;
+    const family = typeof address === 'string' ? net.isIP(address) : 0;
+    if (!family || address.includes('%')) throw createPolicyError('Callback DNS returned an invalid address.');
+    if (isPrivateOrLocalHost(address)) {
+      throw createPolicyError(`Callback host "${host}" resolved to disallowed private/local address "${address}".`);
     }
+    return { address, family };
+  });
+}
+
+// One budget covers resolution, connect, TLS and reading. Preserve Host, SNI
+// and certificate checks on the original URL. Never resolve a second time or
+// borrow an existing connection with a different set of approved addresses.
+async function postWebhook(url, { headers, body, timeoutMs, allowLocalWebhook, lookupFn, challenge = false }) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 120000) : 15000;
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`Timeout after ${budget}ms`));
+      controller.abort();
+    }, budget);
+  });
+  try {
+    const records = await Promise.race([
+      assertPublicCallbackResolution(url, { allowLocalWebhook, lookupFn }), deadline,
+    ]);
+    const transport = new URL(url).protocol === 'https:' ? https : http;
+    const result = new Promise((resolve, reject) => {
+      const req = transport.request(url, {
+        method: 'POST', agent: false, signal,
+        headers: { ...headers, 'Content-Length': Buffer.byteLength(body) },
+        lookup(_host, opts, done) {
+          if (opts.all) done(null, records);
+          else done(null, records[0].address, records[0].family);
+        },
+      }, res => {
+        const status = res.statusCode;
+        const ok = status >= 200 && status < 300;
+        res.on('error', reject);
+        // Never retain callback errors (they may contain credentials).
+        if (!challenge || !ok) {
+          resolve({ status, ok });
+          res.destroy();
+          return;
+        }
+        const chunks = [];
+        let bytes = 0;
+        res.on('data', chunk => {
+          bytes += chunk.length;
+          if (bytes > 65536) {
+            reject(new Error('Challenge response exceeds 64 KiB limit.'));
+            res.destroy();
+          } else chunks.push(chunk);
+        });
+        res.on('end', () => resolve({ status, ok, text: Buffer.concat(chunks).toString('utf8') }));
+      });
+      req.once('error', reject);
+      req.end(body);
+    });
+    return await Promise.race([result, deadline]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -252,7 +308,6 @@ export async function verifyWebhookChallenge({
 }) {
   const validatedUrl = validateCallbackUrl(callbackUrl, { allowLocalWebhook, allowedHosts, provider });
   decodeWhsecSecret(secret);
-  await assertPublicCallbackResolution(validatedUrl, { allowLocalWebhook, lookupFn });
 
   const challenge = crypto.randomBytes(24).toString('base64url');
   const webhookId = `msg_${crypto.randomUUID().replace(/-/g, '')}`;
@@ -268,12 +323,8 @@ export async function verifyWebhookChallenge({
     rawBody,
   });
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(validatedUrl, {
-      method: 'POST',
-      redirect: 'manual',
+  const res = await postWebhook(validatedUrl, {
+      timeoutMs, allowLocalWebhook, lookupFn, challenge: true,
       headers: {
         'Content-Type': 'application/json',
         'webhook-id': webhookId,
@@ -282,34 +333,21 @@ export async function verifyWebhookChallenge({
         'X-MCP-Subscription-Id': subscriptionId,
       },
       body: rawBody,
-      signal: controller.signal,
-    });
-
-    if (res.status >= 300 && res.status < 400) {
-      res.body?.cancel?.().catch(() => {});
-      throw createPolicyError(`Challenge callback redirect blocked (HTTP ${res.status}).`);
-    }
-
-    const text = await res.text();
-    if (!res.ok) {
-      throw new Error(`Challenge callback returned HTTP ${res.status}: ${text.slice(0, 200)}`);
-    }
-
-    let parsed;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw new Error('Challenge callback did not return valid JSON.');
-    }
-
-    if (!parsed || typeof parsed.challenge !== 'string' || !timingSafeEqualStr(parsed.challenge, challenge)) {
-      throw new Error('Challenge callback response did not echo the expected challenge value.');
-    }
-
-    return { ok: true, httpStatus: res.status };
-  } finally {
-    clearTimeout(timer);
+  });
+  if (res.status >= 300 && res.status < 400) {
+    throw createPolicyError(`Challenge callback redirect blocked (HTTP ${res.status}).`);
   }
+  if (!res.ok) throw new Error(`Challenge callback returned HTTP ${res.status}.`);
+  let parsed;
+  try {
+    parsed = JSON.parse(res.text);
+  } catch {
+    throw new Error('Challenge callback did not return valid JSON.');
+  }
+  if (!parsed || typeof parsed.challenge !== 'string' || !timingSafeEqualStr(parsed.challenge, challenge)) {
+    throw new Error('Challenge callback response did not echo the expected challenge value.');
+  }
+  return { ok: true, httpStatus: res.status };
 }
 
 export async function deliverWebhookEvent({
@@ -353,29 +391,9 @@ export async function deliverWebhookEvent({
 
   let lastStatus = null;
   let lastError = null;
-  const totalAttempts = Math.max(1, Number(maxRetries) || 1);
+  const totalAttempts = Math.min(8, Math.max(1, Math.floor(Number(maxRetries)) || 1));
 
   for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
-    try {
-      await assertPublicCallbackResolution(validatedUrl, { allowLocalWebhook, lookupFn });
-    } catch (err) {
-      if (err?.webhookPolicyBlocked) {
-        return {
-          eventId,
-          ok: false,
-          httpStatus: null,
-          attempts: attempt,
-          error: err.message,
-          blocked: true,
-        };
-      }
-      lastError = String(err?.message || err);
-      if (attempt < totalAttempts) {
-        await new Promise((r) => setTimeout(r, 400 * Math.pow(2, attempt - 1)));
-      }
-      continue;
-    }
-
     const timestampSec = Math.floor(Date.now() / 1000);
     const signature = signStandardWebhook({
       secret: subscription.secret,
@@ -384,12 +402,9 @@ export async function deliverWebhookEvent({
       rawBody,
     });
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch(validatedUrl, {
-        method: 'POST',
-        redirect: 'manual',
+      const res = await postWebhook(validatedUrl, {
+        timeoutMs, allowLocalWebhook, lookupFn,
         headers: {
           'Content-Type': 'application/json',
           'webhook-id': eventId,
@@ -398,11 +413,9 @@ export async function deliverWebhookEvent({
           'X-MCP-Subscription-Id': subscription.id,
         },
         body: rawBody,
-        signal: controller.signal,
       });
       lastStatus = res.status;
       if (res.status >= 300 && res.status < 400) {
-        res.body?.cancel?.().catch(() => {});
         return {
           eventId,
           ok: false,
@@ -415,15 +428,15 @@ export async function deliverWebhookEvent({
       if (res.ok) {
         return { eventId, ok: true, httpStatus: res.status, attempts: attempt, error: null, blocked: false };
       }
-      const errBody = (await res.text()).slice(0, 300);
-      lastError = `HTTP ${res.status}: ${errBody}`;
+      lastError = `HTTP ${res.status}`;
       if (res.status >= 400 && res.status < 500 && res.status !== 429) {
         return { eventId, ok: false, httpStatus: res.status, attempts: attempt, error: lastError, blocked: false };
       }
     } catch (err) {
-      lastError = err?.name === 'AbortError' ? `Timeout after ${timeoutMs}ms` : String(err?.message || err);
-    } finally {
-      clearTimeout(timer);
+      lastError = String(err?.message || err);
+      if (err?.webhookPolicyBlocked) {
+        return { eventId, ok: false, httpStatus: null, attempts: attempt, error: lastError, blocked: true };
+      }
     }
 
     if (attempt < totalAttempts) {

@@ -87,7 +87,7 @@ export const controlEvent = {
   },
 };
 export const controlInstruction =
-  'Check task_control on tool replies and call get_task_control at milestones. Apply pending messages in order, read attached media, acknowledge the last id with ack_control_id via get_task_control or update_task_progress. When paused report a checkpoint and poll get_task_control(wait_seconds=25) until resumed. If your cached tool list lacks get_task_control, fetch get_local_task again to read controls and media. After reading, use update_task_progress with note beginning ACK <ack_through> followed by a space and your status. Never start another worker for a control event.';
+  'Check task_control on tool replies and call get_task_control at milestones. Apply pending messages in order, read attached media, acknowledge the last id with ack_control_id via get_task_control or update_task_progress. When paused report a checkpoint and poll get_task_control(wait_seconds=25) until resumed. If your cached tool list lacks get_task_control, fetch get_local_task again with submit_token to read controls and media. After reading, use update_task_progress with note beginning ACK <ack_through> followed by a space and your status. Never start another worker for a control event.';
 
 const buses = new WeakMap();
 const done = (t) => !t || ['completed', 'failed', 'cancelled'].includes(t.status);
@@ -186,7 +186,7 @@ export function controlGate(store, taskId, name) {
   if (!store.db.prepare("SELECT 1 FROM tasks WHERE task_id=? AND status IN ('claimed','running')").get(taskId))
     return;
   const state = controlState(store, taskId);
-  if (state.paused) return 'Task paused. Poll get_task_control (or re-read get_local_task) and wait for resume.';
+  if (state.paused) return 'Task paused. Poll get_task_control (or re-read get_local_task with submit_token) and wait for resume.';
   if ((state.pending && name === 'submit_task_result') || (state.steering && changes.has(name))) {
     return 'Pending instructions. Read get_task_control and acknowledge them. Older client: read task_control on get_local_task, then call update_task_progress with note starting ACK <ack_through> followed by a space and your status.';
   }
@@ -319,7 +319,7 @@ export function includeControls(store, handler) {
     const response = await handler(message, context);
     if (message?.method !== 'tools/call' || message.params?.name === 'get_task_control') return response;
     // Never attach a member's pending notes to a rejected collaboration request.
-    if (response?.result?.isError && /^(?:shared_|send_message$)/.test(message.params?.name)) return response;
+    if (response?.result?.isError && /^(?:get_local_task$|shared_|send_message$)/.test(message.params?.name)) return response;
     const taskId = message.params?.arguments?.task_id;
     const block = response?.result?.content?.[0];
     if (!block?.text || typeof taskId !== 'string' || !context?.provider) return response;

@@ -11,14 +11,18 @@ const str = { type: 'string', minLength: 1 };
 const obj = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const ids = { type: 'array', items: str, uniqueItems: true, maxItems: 64 };
 function schemas(base, prefix) {
-  const additions = { isolation: isolationSchema, acceptance: acceptanceSchema };
+  const callerMode = {
+    type: 'string', enum: ['readonly', 'write', 'full'],
+    description: 'Set this on each local dispatch from the main agent’s current permissions. Use full for unsandboxed full access, write for workspace-only writes and readonly for read-only or unknown access. A workspace task inherits that grant unless narrowed by mode, write scope or server policy.',
+  };
+  const additions = { isolation: isolationSchema, acceptance: acceptanceSchema, caller_mode: callerMode };
   const updated = base.map((t) =>
     [prefix + '_dispatch', prefix + '_followup'].includes(t.name)
       ? { ...t, inputSchema: { ...t.inputSchema, properties: { ...t.inputSchema.properties, ...additions } } }
       : t,
   );
   const properties = updated.find((t) => t.name === prefix + '_dispatch').inputSchema.properties;
-  const { parent_task_id, session_id, continuation_mode, wait_seconds, provider, ...fields } = properties;
+  const { parent_task_id, session_id, continuation_mode, wait_seconds, provider, caller_mode, ...fields } = properties;
   const { prompt, attachments, metadata, context, acceptance, ...defaults } = fields;
   const member = obj(
     { ...fields, key: { type: 'string', pattern: '^[a-zA-Z][a-zA-Z0-9_-]{0,47}$' }, depends_on: ids },
@@ -34,10 +38,11 @@ function schemas(base, prefix) {
   const tools = [
     [
       'dispatch_group',
-      'Dispatch 1–64 tasks. Each key is unique. depends_on holds member keys. Dependencies must finish with policy and acceptance checks passed. Members inherit group defaults.',
+      'Dispatch 1–64 tasks. Each key is unique. depends_on holds member keys. Dependencies must finish with policy and acceptance checks passed. Set caller_mode from the main agent’s current permissions. Members inherit group defaults.',
       obj(
         {
           ...defaults,
+          caller_mode,
           provider,
           max_parallel: { type: 'integer', minimum: 1, maximum: 64 },
           tasks: { type: 'array', items: member, minItems: 1, maxItems: 64 },

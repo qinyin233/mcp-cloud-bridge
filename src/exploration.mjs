@@ -5,7 +5,10 @@ const str = { type: 'string' };
 const positive = { type: 'integer', minimum: 1 };
 const obj = (properties, required) => ({ type: 'object', properties, required, additionalProperties: false });
 const list = (items, maxItems = 16) => ({ type: 'array', minItems: 1, maxItems, items });
-const readFiles = list(obj({ rel_path: str, start_line: positive, end_line: positive }, ['rel_path']));
+const readFiles = list(obj({
+  rel_path: str, start_line: positive, end_line: positive,
+  start_byte: { type: 'integer', minimum: 0, description: 'UTF-8 byte offset within start_line. Use nextStartByte with nextStartLine.' },
+}, ['rel_path']));
 const patch = list(
   obj(
     {
@@ -98,7 +101,7 @@ function batch(files, { task, config, store, clientIp }) {
       if (Date.now() > deadline) throw new Error('Batch time budget reached.');
       return workspaceReadFile(
         task.workspace,
-        { relPath: item.rel_path, startLine: item.start_line, endLine: item.end_line, deadline },
+        { relPath: item.rel_path, startLine: item.start_line, startByte: item.start_byte, endLine: item.end_line, deadline },
         perFile,
       );
     } catch (err) {
@@ -185,7 +188,8 @@ function lookup(name, args, { task, config }) {
       filterLine(line) {
         if (symbols) {
           const match = declaration.exec(line);
-          if (match && match[2].toLowerCase().includes(q.toLowerCase())) return { name: match[2], kind: match[1] };
+          if (match && match[2].toLowerCase().includes(q.toLowerCase()))
+            return { name: match[2], kind: match[1], column: match[0].length - match[2].length + 1 };
         } else {
           const match = refs.exec(line);
           if (match) return { column: match.index + 1 };

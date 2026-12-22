@@ -3,13 +3,23 @@
 **English** | [简体中文](./README.zh-CN.md)
 
 [![CI](https://github.com/qinyin233/mcp-cloud-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/qinyin233/mcp-cloud-bridge/actions/workflows/ci.yml)
-[![Node](https://img.shields.io/badge/node-%3E%3D22.5%20(Node%2024%20LTS)-brightgreen)](#requirements)
+[![Node](https://img.shields.io/badge/node-%3E%3D22.22.1%20(Node%2024%20LTS)-brightgreen)](#requirements)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-blue)](#highlights)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
 
 A **zero-dependency, dual-port local MCP bridge** that connects local coding agents to **remote cloud agents** through **MCP Events (`2026-07-28`)**. A local client can dispatch work, guide a running worker, review its changes and collect its verbatim result.
 
 ---
+
+## Upgrading to v1.2.1
+
+- Use Node.js 22.22.1 or later. Refresh both tool lists. Before migrating a live legacy PID file, verify the executable, entry point, start time and ports, then stop that instance. The new scripts require an instance record before stopping a live process.
+- On every dispatch, followup or group request the local main agent sets `caller_mode` to its current effective permissions. Unsandboxed full access grants `full` to workspace tasks by default. Workspace-only write access maps to `write`. Read-only and unknown access map to `readonly`. Narrow the grant with `mode` for explicit user restrictions. Directory-scoped writes disable automatic shell access. The server checks this declaration against local policy and has no independent view of the caller's sandbox. Older clients can explicitly pass the effective `mode` instead.
+- An empty `allowedWorkspaceRoots` permits only tasks without workspaces. Local tokens grant administrative access. Commands run with the bridge account's OS permissions.
+- Claim once per task. Pass a fresh private random `claim_id` (16–128 letters, digits, underscores or hyphens) to `get_local_task` and reuse it on transport retries. After success, the task's `submit_token` also authorizes a reread. Send duplicate notifications to the same worker. Legacy callers can omit the key on initial claim. If the response is lost without a key, cancel and dispatch again locally.
+- An admitted, unclaimed task expires 1800 seconds after delivery attempts finish. Inspect `claim_deadline`. Redelivery of an unclaimed task renews the deadline. Pausing suspends expiry and resuming renews it. The scheduler checks at intervals of up to 30 seconds and cancels overdue tasks to release capacity. Claimed or running tasks are exempt. Set `unclaimedTaskTimeoutSeconds` to 1–604800 or 0 to disable.
+- Edits require UTF-8. Deletion requires a current write receipt, so old records or externally modified files cannot justify deletion. Redispatch changed path attachments after reviewing the new contents. For long lines use the search hit's `byteOffset` as `start_byte`, then follow `nextStartLine` and `nextStartByte`.
+- Run `npm run history -- --days 90` to preview database usage and eligible counts. Back up first. Adding `--apply` deletes eligible history, audit events and stale subscriptions. Connected active or recent sessions, branches, groups and retained copies are protected. Purging is manual. Each in-memory IP table holds up to `security.maxTrackedIps` addresses (default 8192).
 
 ## Why `mcp-cloud-bridge`?
 
@@ -39,9 +49,9 @@ flowchart LR
 
 ## Highlights
 
-- **Zero third-party dependencies**: Pure Node.js (`>= 22.5.0`, built-in `node:sqlite`, native `fetch`, `node:crypto`).
+- **Zero third-party dependencies**: Pure Node.js (`>= 22.22.1`, built-in `node:sqlite`, native `fetch`, `node:crypto`).
 - **Vendor-neutral routing** gives each configured `providers.<name>` its own secret, route, egress and webhook allowlists, tasks and subscriptions.
-- **Least-privilege capability presets**: Local agents choose `mode: "readonly"` (default), `"write"` (optional `write_subdir` confinement), or `"full"` (read/write + local command execution) per task.
+- **Delegated access** follows the local caller’s current permissions with `readonly`, `write` and `full` presets.
 - **Two-layer session continuation** uses a recorded worker handle when available. A replacement worker can resume from a bounded SQLite checkpoint.
 - **Soft circuit-breaker & live cancellation (`bridge_cancel`)**: Atomically revokes task permissions, kills running local command process trees (`taskkill /T /F` on Windows, process group `SIGKILL` on Unix), and emits a signed `local_task.cancelled` webhook.
 - **Bidirectional multimodal support**: Pass images, PDFs, or audio via `attachments` on dispatch/follow-up, or let remote agents call `workspace_read_media` / `workspace_write_media` (up to 10 MiB per file, 24 MiB HTTP body).
@@ -98,6 +108,10 @@ Use `bridge_shared_publish`, `bridge_shared_read`, `bridge_shared_list` and `bri
 
 Set `acceptance` on `bridge_dispatch`, `bridge_followup` or an individual group member. Provide at least one file or check. The bridge verifies regular files in the workspace and task-specific command audit records. Checks require execution permission. Run each exact command from the workspace root after final edits. The latest start of each command counts. Checks require exit code 0 by default. With `require_tests_pass: false`, each command must still finish normally.
 
+Run checks that generate `required_files` before checks that consume them. Each required command records a fingerprint of input paths and file metadata at startup and the versions of declared files at exit. Both must match the workspace at submission. Rerun affected checks after changing sources or outputs. Use one build command for outputs that must change together. Wait for all commands to finish or explicitly stop unwanted jobs. Even without acceptance criteria, active commands yield `waiting_for_commands` on completion requests. A strict continuation violation ends the task as failed.
+
+Input scans skip the directories omitted by file listing, plus `.pytest_cache`, `.ruff_cache` and `.mypy_cache`. Specify individual outputs there in `required_files` if permitted by the write policy. Scans do not follow links. File metadata cannot attest to external dependencies or link targets. A scan is limited to 10,000 entries, 64 directory levels and one second. Incomplete scans cannot pass verification. Use a smaller workspace or fix access issues, then rerun checks.
+
 On `repair: true` the same worker fixes the problem, reruns checks and resubmits within the task. Use a new job key for each intentional rerun. `max_repair_rounds` defaults to 0 and allows up to 10. Waiting for running commands uses no repair round. `bridge_acceptance_attempts(task_id)` returns the original submissions and evidence. Inspect `status`, `policy_ok` and `verification_ok` separately. A completed task can fail verification after exhausting its retries. Unconfigured checks do not count as verified.
 
 ### Review and merge isolated work
@@ -121,7 +135,7 @@ Update the [remote agent instructions](./docs/cloud-agent-prompt.md) so workers 
 
 ## Requirements
 
-- **Node.js `>= 22.5.0`** (Node.js 24 LTS recommended)
+- **Node.js `>= 22.22.1`** (Node.js 24 LTS recommended)
 - Optional: **`cloudflared`** (or any HTTPS reverse proxy / tunnel) if exposing `remotePort` (`18766`) to cloud-hosted agents
 
 ---
@@ -249,7 +263,7 @@ Configure each provider under a slug matching `^[a-z0-9][a-z0-9_-]{0,31}$`. Both
 | `bridge_result` | Long-poll (`wait_seconds` up to 60s) and fetch verbatim `raw_result` + write/command audit trail |
 | `bridge_list_tasks` | List recent tasks filtered by status/limit |
 | `bridge_subscriptions` | Inspect active MCP Event subscriptions, expiration (`refreshBefore`), and last delivery status |
-| `bridge_redeliver` | Retry an admitted, non-terminal task once the prior delivery has finished |
+| `bridge_redeliver` | Retry an admitted, unclaimed task once the prior delivery has finished |
 | `bridge_audit_log` | Inspect workspace writes, executed commands, and blocked security events |
 
 Control operations accept an optional `idempotency_key` for retries. If a cached tool list lacks the acknowledgement field, read `task_control` and media via `get_local_task`. After processing, send a progress note starting with `ACK 8 ` followed by the status. Replace 8 with the returned `ack_through`.

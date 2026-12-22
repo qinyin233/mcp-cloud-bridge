@@ -18,9 +18,10 @@
    - Each provider defines `allowedWebhookHosts` (default `[]`, fail-closed).
    - Callback URLs must use HTTPS on port 443 with no embedded credentials.
    - Pre-request DNS resolution blocks loopback, RFC 1918 LAN, link-local metadata (`169.254.0.0/16`), CGNAT (`100.64.0.0/10`), and IPv4-mapped IPv6 addresses.
-   - HTTP `3xx` redirects are strictly blocked (`redirect: 'manual'`) on both challenge verification and event delivery.
+   - Both request paths connect only to the validated addresses, preserve TLS name verification and reject redirects. Per-attempt timeouts cover DNS, connection and response handling. Challenge bodies are capped at 64 KiB. Error bodies are discarded.
 6. **Workspace Read/Write & Command Execution Guardrails**:
-   - Workspaces must reside within `allowedWorkspaceRoots`.
+   - Only the authenticated local main agent declares its current `caller_mode`. A workspace task inherits this grant by default, bounded by server policy. The declaration is a local trust decision and does not attest an OS sandbox. Cloud workers have no grant-setting endpoint.
+   - Workspaces must reside within `allowedWorkspaceRoots`. An empty list disables workspace access. All local clients are trusted administrators.
    - Symlink / junction escape checks, `..` traversal prevention, protected directory blocks (`.git`, `.github`, `.vscode`, `.agents`, `.claude`, `.codex`, `.cursor`, `.gemini`, `node_modules`), secret file blocks (`.env`, `*.pem`, `*.key`, `id_rsa`, `auth.json`, etc.), and dangerous binary/script extension blocks.
    - Pre-existing user files cannot be deleted remotely (`workspace_delete_file` only deletes files created during the current task).
    - `workspace_run_command` is opt-in per task (`allow_exec: true`), scrubs sensitive environment variables, blocks catastrophic/credential-theft patterns, enforces timeouts and output caps, and supports live process-tree termination via `bridge_cancel`.

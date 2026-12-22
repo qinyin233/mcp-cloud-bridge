@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { redactText } from './config.mjs';
-import { mergeHandoff } from './continuation.mjs';
+import { continuationViolation, mergeHandoff } from './continuation.mjs';
 import { timingSafeEqualStr } from './db.mjs';
 import { checkBlockedCommand, hasActiveCommands } from './exec.mjs';
-import { resolveSafeWriteTarget } from './workspace.mjs';
+import { isIgnoredDirectory, resolveSafeWriteTarget, validateWorkspaceRoot } from './workspace.mjs';
+import { fileStamp } from './workspace-version.mjs';
 
 // The audit stores the first 1000 characters. A truncated longer command
 // must never match a required check, even if it has the same prefix.
@@ -148,40 +150,85 @@ export function acceptanceAttempts(store, taskId) {
 
 const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-// Use the write counter for bridge operations and filesystem identity for
-// external edits to required artifacts, without reading their contents.
-function snapshot(store, task, config, criteria) {
+const pathKey = (name) => (process.platform === 'win32' ? name.toLowerCase() : name);
+const generatedCaches = new Set(['.pytest_cache', '.ruff_cache', '.mypy_cache']);
+
+// Fingerprint file metadata only. Never follow links or read workspace file
+// contents. An incomplete scan cannot certify a check, even on a repeated run.
+function inputVersion(store, task, config, criteria) {
+  const outputs = new Set(criteria.required_files.map(pathKey));
+  const files = [];
+  const deadline = performance.now() + 1000;
+  let entries = 0;
+  function visit(dir, relative, depth) {
+    if (depth > 64) throw Error('Tree too deep.');
+    const handle = fs.opendirSync(dir);
+    try {
+      for (let entry; (entry = handle.readSync()); ) {
+        if (++entries > 10000 || performance.now() > deadline) throw Error('Scan limit reached.');
+        const rel = relative + entry.name;
+        const file = path.join(dir, entry.name);
+        const stat = fs.lstatSync(file, { bigint: true });
+        if (stat.isDirectory()) {
+          if (!isIgnoredDirectory(entry.name) && !generatedCaches.has(entry.name)) visit(file, rel + '/', depth + 1);
+        } else if (!outputs.has(pathKey(rel))) {
+          files.push(digest([rel, fileStamp(stat)]));
+        }
+      }
+    } finally {
+      handle.closeSync();
+    }
+  }
+  let rootId;
+  try {
+    const root = validateWorkspaceRoot(task.workspace, config);
+    const stat = fs.lstatSync(root, { bigint: true });
+    rootId = [String(stat.dev), String(stat.ino)];
+    visit(root, '', 0);
+  } catch {
+    return null;
+  }
+  return digest([rootId, store.getWorkspaceWriteStats(task.taskId).count, files.sort()]);
+}
+
+function outputSnapshot(workspace, config, criteria) {
   const files = [],
     versions = [];
   for (const path of criteria.required_files) {
     try {
-      const { targetPath } = resolveSafeWriteTarget(task.workspace, path, {}, config);
+      const { targetPath } = resolveSafeWriteTarget(workspace, path, {}, config);
       const stat = fs.lstatSync(targetPath, { bigint: true });
       if (!stat.isFile()) throw new Error('Expected regular file.');
-      versions.push([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String));
+      versions.push(fileStamp(stat));
       files.push({ path, ok: true });
     } catch {
       versions.push(null);
       files.push({ path, ok: false, reason: 'Missing, restricted or not a regular file.' });
     }
   }
-  return { files, version: digest([store.getWorkspaceWriteStats(task.taskId).count, versions]) };
+  return { files, versions };
 }
 
-// Capture before spawning. A slow earlier check can finish after a newer
-// failure, so order by start rather than by audit insertion or wall time.
-export function acceptanceVersion(store, task, config) {
+// Keep start order and inputs fixed. A check may produce required_files, so
+// bind them at exit instead. Each check must still match the final workspace.
+export function beginAcceptanceCheck(store, task, config, command) {
   const criteria = criteriaFor(store, task.taskId);
-  if (!criteria?.required_checks.length) return null;
-  const { version } = snapshot(store, task, config, criteria);
+  if (!criteria?.required_checks.includes(command)) return null;
+  const inputs = inputVersion(store, task, config, criteria);
+  const workspace = task.workspace;
   const { starts } = store.db
     .prepare('UPDATE task_acceptance SET starts=starts+1 WHERE task_id=? RETURNING starts')
     .get(task.taskId);
-  return { version, order: starts };
+  return () => ({
+    version: inputs && digest([inputs, outputSnapshot(workspace, config, criteria).versions]),
+    order: starts,
+  });
 }
 
 function verify(store, task, config, criteria) {
-  const { version, files } = snapshot(store, task, config, criteria);
+  const { versions, files } = outputSnapshot(task.workspace, config, criteria);
+  const inputs = criteria.required_checks.length ? inputVersion(store, task, config, criteria) : null;
+  const version = inputs && digest([inputs, versions]);
   const select = store.db.prepare(
     'SELECT id, exit_code, timed_out, write_version, rel_cwd FROM workspace_commands WHERE task_id=? AND command=? ORDER BY start_order DESC, id DESC LIMIT 1',
   );
@@ -192,6 +239,8 @@ function verify(store, task, config, criteria) {
     if (row.rel_cwd !== '.') reason = 'Run from workspace root.';
     else if (row.timed_out) reason = 'Timed out.';
     else if (row.exit_code === null) reason = 'Did not finish normally.';
+    else if (!version || !row.write_version)
+      reason = 'Incomplete snapshot. Check access or use a smaller workspace and rerun.';
     else if (row.write_version !== version) reason = 'Workspace changed. Rerun after final edits.';
     else if (criteria.require_tests_pass && row.exit_code !== 0) reason = 'Nonzero exit code.';
     return { command, ok: !reason, audit_id: row.id, exit_code: row.exit_code, ...(reason ? { reason } : {}) };
@@ -201,7 +250,9 @@ function verify(store, task, config, criteria) {
 
 export function evaluateSubmission({ store, config, task, args }) {
   const criteria = criteriaFor(store, args.task_id);
-  if (!criteria) return { repair: false };
+  const active = hasActiveCommands(args.task_id);
+  // Preserve the store's normal terminal/replay checks on unconditional submissions.
+  if (!criteria && (!active || args.status !== 'completed' || !task?.submitToken)) return { repair: false };
   const current = store.getTask(args.task_id);
   if (
     !task ||
@@ -221,9 +272,12 @@ export function evaluateSubmission({ store, config, task, args }) {
   }
   // An invalid handoff is a protocol error, not a failed repair attempt.
   if (args.handoff != null) mergeHandoff(current.handoff, args.handoff);
-  const previous = latest(store, current.taskId);
-  const active = hasActiveCommands(current.taskId);
-  if (active && args.status === 'completed') {
+  // A continuation violation must follow the store's terminal failure path,
+  // without giving a replacement worker permission to continue repairing.
+  const violation =
+    args.status === 'completed' && continuationViolation(current, args.subagent_name, args.reused_subagent);
+  const status = violation ? 'failed' : args.status;
+  if (active && status === 'completed') {
     return {
       repair: true,
       accepted: false,
@@ -234,15 +288,17 @@ export function evaluateSubmission({ store, config, task, args }) {
         'Wait for running commands to finish or stop them. Check outputs, then submit again. No repair round was consumed.',
     };
   }
+  if (!criteria) return { repair: false };
+  const previous = latest(store, current.taskId);
   const verification = verify(store, current, config, criteria);
-  if (active) {
+  if (active || violation) {
     verification.ok = false;
-    verification.reason = 'Commands still running.';
+    verification.reason = violation || 'Commands still running.';
   }
-  const fingerprint = digest([args.status, args.raw_result, verification]);
+  const fingerprint = digest([status, args.raw_result, verification]);
   const replayed = previous?.fingerprint === fingerprint;
   const attempt = replayed ? previous.attempt : (previous?.attempt ?? 0) + 1;
-  const repair = args.status === 'completed' && !verification.ok && attempt <= criteria.max_repair_rounds;
+  const repair = status === 'completed' && !verification.ok && attempt <= criteria.max_repair_rounds;
   if (!replayed) {
     store.db
       .prepare(
@@ -251,7 +307,7 @@ export function evaluateSubmission({ store, config, task, args }) {
       .run(
         current.taskId,
         attempt,
-        args.status,
+        status,
         args.raw_result ?? null,
         JSON.stringify(verification),
         Number(repair),

@@ -1,20 +1,18 @@
 $projectRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $dataDir = Join-Path $projectRoot 'data'
+. (Join-Path $PSScriptRoot 'instance.ps1')
 $bridgeProcessId = $null
-
 foreach ($name in @('bridge', 'cloudflared')) {
-  $pidFile = Join-Path $dataDir "$name.pid"
-  if (Test-Path $pidFile) {
-    $pidVal = (Get-Content $pidFile | Select-Object -First 1)
-    $proc = if ($pidVal -match '^\d+$') { Get-Process -Id ([int]$pidVal) -ErrorAction SilentlyContinue } else { $null }
-    if ($proc) {
-      if ($name -eq 'bridge' -and $proc.ProcessName -eq 'node') { $bridgeProcessId = $proc.Id }
-      Write-Host "${name}: RUNNING (PID $pidVal)"
+  try {
+    $instance = Get-BridgeInstance $name
+    if ($instance) {
+      if ($name -eq 'bridge') { $bridgeProcessId = $instance.Id }
+      Write-Host "$name RUNNING (PID $($instance.Id))"
     } else {
-      Write-Host "${name}: STOPPED (stale pid $pidVal)"
+      Write-Host "$name STOPPED"
     }
-  } else {
-    Write-Host "${name}: STOPPED"
+  } catch {
+    Write-Host "$name UNVERIFIED. Check instance identity."
   }
 }
 
