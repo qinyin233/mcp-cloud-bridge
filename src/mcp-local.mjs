@@ -1,14 +1,9 @@
-import path from 'node:path';
+import { orchestration } from './orchestration.mjs';
+import { taskExtras } from './dispatch.mjs';
 import { principalFor } from './identity.mjs';
-import { cancelTaskCommands } from './exec.mjs';
-import { deriveSuggestedTaskName } from './mcp-remote.mjs';
+import { continuationPlan } from './continuation.mjs';
+import { initControl, localControlTools, localControl, controlState } from './control.mjs';
 import { deliverWebhookEvent, getAllowedWebhookHosts } from './webhooks.mjs';
-import {
-  isPathInside,
-  validateDispatchAttachments,
-  validateWorkspaceRoot,
-  validateWriteSubdir,
-} from './workspace.mjs';
 
 const SUPPORTED_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_WAIT_SECONDS = 60;
@@ -143,7 +138,7 @@ function buildLocalTools(config) {
           },
           continuation_mode: {
             type: 'string',
-            enum: ['prefer_reuse', 'require_reuse'],
+            enum: ['prefer_reuse', 'require_reuse', 'fresh'],
             description: 'Default "prefer_reuse" (fallback to checkpoint if original worker is gone); "require_reuse" fails if original worker is unavailable.',
           },
           context: { type: 'string' },
@@ -300,7 +295,7 @@ function jsonRpcError(id, code, message) {
   return { jsonrpc: '2.0', id: id ?? null, error: { code, message } };
 }
 
-function summarizeTask(task) {
+function summarizeTask(task, store) {
   const effectiveMode = !task.allowWrite && !task.allowExec
     ? 'readonly'
     : task.allowWrite && task.allowExec
@@ -309,6 +304,7 @@ function summarizeTask(task) {
         ? 'write'
         : 'exec';
   return {
+    ...taskExtras(store, task.taskId),
     task_id: task.taskId,
     provider: task.provider,
     session_id: task.sessionId,
@@ -328,6 +324,8 @@ function summarizeTask(task) {
     required_model: task.requiredModel,
     required_effort: task.requiredEffort,
     progress_note: task.progressNote,
+    handoff: task.handoff,
+    control: task.submitToken ? controlState(store,task.taskId) : null,
     actual_model: task.actualModel,
     actual_effort: task.actualEffort,
     submitted_by: task.submittedBy,
@@ -354,9 +352,7 @@ async function pushTaskToSubscribers({ store, config, task, log }) {
     };
   }
 
-  const targetSubagentName = task.checkpoint?.target_subagent_name || null;
-  const suggestedTaskName = deriveSuggestedTaskName(task.sessionId, task.taskId);
-  const isFollowup = Boolean(task.parentTaskId || (task.checkpoint && task.checkpoint.turn_count > 0));
+  const {targetSubagentName, suggestedTaskName, isFollowup, instruction} = continuationPlan(task);
   const eventData = {
     task_id: task.taskId,
     session_id: task.sessionId,
@@ -374,7 +370,7 @@ async function pushTaskToSubscribers({ store, config, task, log }) {
     required_effort: task.requiredEffort,
     created_at: task.createdAt,
     dispatch_hint: isFollowup
-      ? `Follow-up in session "${task.sessionId}" (${task.continuationMode || 'prefer_reuse'}, target_subagent_name=${targetSubagentName || suggestedTaskName}). Call get_local_task("${task.taskId}"), prefer continuing the existing remote worker with NEW task_id/submit_token if reachable (else start "${suggestedTaskName}" from checkpoint per continuation_mode), never overwrite old task results, and submit verbatim output via submit_task_result.`
+      ? 'Call get_local_task(' + task.taskId + '). ' + instruction
       : `Call get_local_task("${task.taskId}"), execute or delegate to a remote worker named "${suggestedTaskName}" matching execution_contract (run multiple tasks in parallel across different sessions; never mix task_id/submit_token; report subagent_name when applicable), and submit verbatim output via submit_task_result.`,
   };
 
@@ -443,7 +439,7 @@ async function pushCancelToSubscribers({ store, config, task, reason, killedProc
       note: 'Local cancel succeeded; no active remote subscription for local_task.cancelled (optional cloud interrupt notification skipped).',
     };
   }
-  const suggestedTaskName = deriveSuggestedTaskName(task.sessionId, task.taskId);
+  const { suggestedTaskName } = continuationPlan(task);
   const eventData = {
     task_id: task.taskId,
     session_id: task.sessionId,
@@ -501,7 +497,16 @@ async function pushCancelToSubscribers({ store, config, task, reason, killedProc
 }
 
 export function createLocalMcpHandler({ store, config, log }) {
+  initControl(store);
+  const controls = localControlTools('bridge');
+  const actions = new Map(controls.map(tool => [tool.name, tool.name.slice('bridge_'.length)]));
   const localTools = buildLocalTools(config);
+  const team = orchestration({
+    store, config, log, prefix: 'bridge', base: localTools, summarize: summarizeTask,
+    push: task => pushTaskToSubscribers({ store, config, task, log }),
+    pushCancel: (task, reason, killedProcesses) =>
+      pushCancelToSubscribers({ store, config, task, reason, killedProcesses, log }),
+  });
   return async function handleLocalRpc(message) {
     if (!message || typeof message !== 'object' || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
       return jsonRpcError(message?.id, -32600, 'Invalid JSON-RPC 2.0 request.');
@@ -534,7 +539,7 @@ export function createLocalMcpHandler({ store, config, log }) {
             },
             serverInfo: {
               name: 'mcp-cloud-bridge-local',
-              version: '1.0.0',
+              version: '1.2.0',
             },
           },
         };
@@ -545,7 +550,7 @@ export function createLocalMcpHandler({ store, config, log }) {
           jsonrpc: '2.0',
           id,
           result: {
-            tools: localTools,
+            tools: [...team.tools, ...controls],
           },
         };
       }
@@ -553,291 +558,22 @@ export function createLocalMcpHandler({ store, config, log }) {
       if (method === 'tools/call') {
         const toolName = params?.name;
         const args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
-
-        if (toolName === 'bridge_dispatch' || toolName === 'bridge_followup') {
-          if (!args.prompt || typeof args.prompt !== 'string' || args.prompt.trim() === '') {
-            return { jsonrpc: '2.0', id, result: toolErr('prompt must be a non-empty string.') };
+        if (actions.has(toolName)) {
+          try {
+            const data = await localControl(store,config,actions.get(toolName),args);
+            if (actions.get(toolName) === 'resume') store.scheduler.pump();
+            return { jsonrpc: '2.0', id, result: toolOk(data) };
+          } catch (err) {
+            return { jsonrpc: '2.0', id, result: toolErr(err.message) };
           }
-
-          const isFollowupCall = toolName === 'bridge_followup';
-          let parentTask = null;
-          let resolvedSessionId = args.session_id ? String(args.session_id).trim() : null;
-
-          if (args.parent_task_id) {
-            parentTask = store.getTask(String(args.parent_task_id).trim());
-            if (!parentTask) {
-              return { jsonrpc: '2.0', id, result: toolErr(`parent_task_id not found: ${args.parent_task_id}`) };
-            }
-            if (resolvedSessionId && parentTask.sessionId && resolvedSessionId !== parentTask.sessionId) {
-              return {
-                jsonrpc: '2.0',
-                id,
-                result: toolErr(`session_id ("${resolvedSessionId}") does not match parent_task_id's session ("${parentTask.sessionId}").`),
-              };
-            }
-            resolvedSessionId = parentTask.sessionId || resolvedSessionId;
-          } else if (resolvedSessionId) {
-            parentTask = store.getLatestTaskInSession(resolvedSessionId);
-          }
-
-          const provider = args.provider === undefined
-            ? (parentTask?.provider ?? config.defaultProvider)
-            : args.provider;
-          if (!config.enabledProviders.has(provider)) {
-            return { jsonrpc: '2.0', id, result: toolErr('Unknown or disabled provider.') };
-          }
-          if (parentTask && provider !== parentTask.provider) {
-            return { jsonrpc: '2.0', id, result: toolErr('Cannot change provider within a task session.') };
-          }
-          if (isFollowupCall && !parentTask) {
-            return {
-              jsonrpc: '2.0',
-              id,
-              result: toolErr('bridge_followup requires an existing parent_task_id or a session_id with prior tasks.'),
-            };
-          }
-
-          if (resolvedSessionId) {
-            const activeInSession = store.findActiveTaskInSession(resolvedSessionId);
-            if (activeInSession) {
-              return {
-                jsonrpc: '2.0',
-                id,
-                result: toolErr(
-                  `Session "${resolvedSessionId}" already has an active task (${activeInSession.taskId}, status=${activeInSession.status}). Wait for it to finish or call bridge_cancel before dispatching another turn in the same session.`
-                ),
-              };
-            }
-          }
-
-          let validatedWorkspace = null;
-          const workspaceInput = args.workspace !== undefined
-            ? args.workspace
-            : (parentTask ? parentTask.workspace : null);
-          if (workspaceInput !== undefined && workspaceInput !== null && String(workspaceInput).trim() !== '') {
-            try {
-              validatedWorkspace = validateWorkspaceRoot(String(workspaceInput), config);
-            } catch (err) {
-              return { jsonrpc: '2.0', id, result: toolErr(`Invalid workspace: ${err.message}`) };
-            }
-          }
-
-          for (const key of ['allow_write', 'allow_exec']) {
-            for (const value of [args[key], args.metadata?.[key]]) {
-              if (value !== undefined && typeof value !== 'boolean') {
-                return { jsonrpc: '2.0', id, result: toolErr(key + ' must be boolean.') };
-              }
-            }
-          }
-          const rawMode = args.mode !== undefined
-            ? args.mode
-            : (args.metadata && typeof args.metadata === 'object' ? args.metadata.mode : undefined);
-          let modeWriteDefault = parentTask && isFollowupCall ? parentTask.allowWrite : false;
-          let modeExecDefault = parentTask && isFollowupCall ? parentTask.allowExec : false;
-          if (rawMode !== undefined && rawMode !== null && String(rawMode).trim() !== '') {
-            const normalizedMode = String(rawMode).trim().toLowerCase();
-            if (normalizedMode === 'readonly') {
-              modeWriteDefault = false;
-              modeExecDefault = false;
-            } else if (normalizedMode === 'write') {
-              modeWriteDefault = true;
-              modeExecDefault = false;
-            } else if (normalizedMode === 'full') {
-              modeWriteDefault = true;
-              modeExecDefault = true;
-            } else {
-              return {
-                jsonrpc: '2.0',
-                id,
-                result: toolErr(`Invalid mode "${rawMode}". Expected "readonly", "write", or "full".`),
-              };
-            }
-          }
-
-          const metaAllowWrite = args.metadata && typeof args.metadata === 'object' && args.metadata.allow_write !== undefined
-            ? Boolean(args.metadata.allow_write)
-            : undefined;
-          const allowWrite = args.allow_write !== undefined
-            ? Boolean(args.allow_write)
-            : (metaAllowWrite !== undefined ? metaAllowWrite : modeWriteDefault);
-          if (allowWrite && !validatedWorkspace) {
-            return { jsonrpc: '2.0', id, result: toolErr('allow_write=true (or mode="write"/"full") requires a valid workspace directory.') };
-          }
-          if (allowWrite && config.allowWorkspaceWrite === false) {
-            return { jsonrpc: '2.0', id, result: toolErr('allowWorkspaceWrite is disabled globally in config.json.') };
-          }
-
-          const metaAllowExec = args.metadata && typeof args.metadata === 'object' && args.metadata.allow_exec !== undefined
-            ? Boolean(args.metadata.allow_exec)
-            : undefined;
-          const allowExec = args.allow_exec !== undefined
-            ? Boolean(args.allow_exec)
-            : (metaAllowExec !== undefined ? metaAllowExec : modeExecDefault);
-          if (allowExec && !validatedWorkspace) {
-            return { jsonrpc: '2.0', id, result: toolErr('allow_exec=true (or mode="full") requires a valid workspace directory.') };
-          }
-          if (allowExec && config.allowCommandExec === false) {
-            return { jsonrpc: '2.0', id, result: toolErr('allowCommandExec is disabled globally in config.json.') };
-          }
-
-          let validatedSubdir = null;
-          const subdirInput = args.write_subdir !== undefined
-            ? args.write_subdir
-            : (parentTask && isFollowupCall && allowWrite ? parentTask.writeSubdir : null);
-          if (subdirInput !== undefined && subdirInput !== null && String(subdirInput).trim() !== '') {
-            if (!validatedWorkspace || !allowWrite) {
-              return {
-                jsonrpc: '2.0',
-                id,
-                result: toolErr('write_subdir requires both workspace and allow_write=true.'),
-              };
-            }
-            try {
-              validatedSubdir = validateWriteSubdir(validatedWorkspace, String(subdirInput), config);
-            } catch (err) {
-              return { jsonrpc: '2.0', id, result: toolErr(`Invalid write_subdir: ${err.message}`) };
-            }
-          }
-
-          let normalizedAttachments = [];
-          const rawAttachments = args.attachments !== undefined
-            ? args.attachments
-            : (args.metadata && typeof args.metadata === 'object' ? args.metadata.attachments : undefined);
-          if (rawAttachments !== undefined) {
-            try {
-              normalizedAttachments = validateDispatchAttachments(rawAttachments, validatedWorkspace, config);
-            } catch (err) {
-              return { jsonrpc: '2.0', id, result: toolErr(`Invalid attachments: ${err.message}`) };
-            }
-          }
-
-          let continuationMode = null;
-          let checkpoint = null;
-          if (parentTask) {
-            const requestedCont = args.continuation_mode
-              ? String(args.continuation_mode).trim().toLowerCase()
-              : 'prefer_reuse';
-            if (!['prefer_reuse', 'require_reuse', 'fresh'].includes(requestedCont)) {
-              return {
-                jsonrpc: '2.0',
-                id,
-                result: toolErr(`Invalid continuation_mode "${args.continuation_mode}".`),
-              };
-            }
-            continuationMode = requestedCont;
-            checkpoint = store.buildSessionCheckpoint(resolvedSessionId);
-          }
-
-          const activeTasks = store
-            .listTasks({ limit: 50 })
-            .filter((t) => !['completed', 'failed', 'cancelled'].includes(t.status));
-          const slotCapacityWarning = activeTasks.length >= 6
-            ? `Currently ${activeTasks.length} active non-terminal task(s). Some remote agent runtimes cap concurrent subagent slots; consider waiting for running tasks to finish or cancelling stale tasks.`
-            : null;
-
-          let concurrentWriteWarning = null;
-          if (allowWrite && validatedWorkspace) {
-            const newRoot = validatedSubdir ? path.resolve(validatedWorkspace, validatedSubdir) : validatedWorkspace;
-            const overlapping = activeTasks.filter(
-              (t) =>
-                t.allowWrite &&
-                t.workspace &&
-                (() => {
-                  const existingRoot = t.writeSubdir ? path.resolve(t.workspace, t.writeSubdir) : t.workspace;
-                  return isPathInside(existingRoot, newRoot) || isPathInside(newRoot, existingRoot);
-                })()
-            );
-            if (overlapping.length > 0) {
-              const ids = overlapping.map((t) => `${t.taskId}(${t.writeSubdir || '.'})`).join(', ');
-              concurrentWriteWarning =
-                `Concurrent writable task(s) overlap this write scope: ${ids}. Assign distinct write_subdir values (e.g., "out/sub-1", "out/sub-2") to prevent concurrent file overwrite conflicts.`;
-            }
-          }
-
-          const providerDefaults = config.providers?.[provider] || {};
-          const task = store.createTask({
-            provider,
-            prompt: args.prompt,
-            context: typeof args.context === 'string' ? args.context : null,
-            workspace: validatedWorkspace,
-            allowWrite,
-            allowExec,
-            writeSubdir: validatedSubdir,
-            sessionId: resolvedSessionId,
-            parentTaskId: parentTask ? parentTask.taskId : null,
-            continuationMode,
-            checkpoint,
-            attachments: normalizedAttachments,
-            metadata: args.metadata && typeof args.metadata === 'object' ? args.metadata : {},
-            requiredModel: args.model || (parentTask && isFollowupCall ? parentTask.requiredModel : null) || providerDefaults.defaultModel || config.defaultModel || 'auto',
-            requiredEffort: args.reasoning_effort || (parentTask && isFollowupCall ? parentTask.requiredEffort : null) || providerDefaults.defaultReasoningEffort || config.defaultReasoningEffort || 'auto',
-            channel: args.channel !== undefined
-              ? (args.channel ? String(args.channel) : null)
-              : (parentTask && isFollowupCall ? parentTask.channel : null),
-          });
-
-          const push = await pushTaskToSubscribers({ store, config, task, log });
-
-          const waitSec = Math.max(0, Math.min(Number(args.wait_seconds) || 0, MAX_WAIT_SECONDS));
-          const finalTask = waitSec > 0 && push.succeeded > 0
-            ? await store.waitForTask(task.taskId, waitSec * 1000)
-            : store.getTask(task.taskId);
-
-          const payload = {
-            ...summarizeTask(finalTask),
-            webhook_push: push,
-          };
-          if (checkpoint) {
-            payload.target_subagent_name = checkpoint.target_subagent_name;
-          }
-          if (concurrentWriteWarning) {
-            payload.concurrent_write_warning = concurrentWriteWarning;
-          }
-          if (slotCapacityWarning) {
-            payload.slot_capacity_warning = slotCapacityWarning;
-          }
-          if (finalTask.status === 'completed') {
-            payload.raw_result = finalTask.rawResult;
-            payload.workspace_writes = store.listWorkspaceWrites({ taskId: finalTask.taskId });
-            payload.workspace_commands = store.listWorkspaceCommands({ taskId: finalTask.taskId });
-          }
-          return { jsonrpc: '2.0', id, result: toolOk(payload) };
         }
 
-        if (toolName === 'bridge_cancel') {
-          const reason = typeof args.reason === 'string' && args.reason.trim() !== ''
-            ? args.reason.trim()
-            : 'Cancelled by local agent.';
-          const res = store.cancelTask(args.task_id, reason);
-          if (!res.ok) {
-            return { jsonrpc: '2.0', id, result: toolErr(res.error) };
+        if (team.has(toolName)) {
+          try {
+            return { jsonrpc: '2.0', id, result: toolOk(await team.call(toolName,args)) };
+          } catch (err) {
+            return { jsonrpc: '2.0', id, result: toolErr(err.message) };
           }
-          const killedProcesses = await cancelTaskCommands(args.task_id);
-          store.recordSecurityEvent({
-            eventType: 'task_cancelled',
-            clientIp: '127.0.0.1',
-            taskId: args.task_id,
-            detail: `Soft circuit-breaker cancelled task (killed_processes=${killedProcesses}): ${reason}`,
-          });
-          const cancelPush = await pushCancelToSubscribers({
-            store,
-            config,
-            task: res.task,
-            reason,
-            killedProcesses,
-            log,
-          });
-          log?.(`Cancelled task ${args.task_id} (killed_processes=${killedProcesses}): ${reason}`);
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolOk({
-              cancelled: true,
-              killed_processes: killedProcesses,
-              cancel_webhook_push: cancelPush,
-              ...summarizeTask(res.task),
-            }),
-          };
         }
 
         if (toolName === 'bridge_status') {
@@ -849,7 +585,7 @@ export function createLocalMcpHandler({ store, config, log }) {
             jsonrpc: '2.0',
             id,
             result: toolOk({
-              ...summarizeTask(task),
+              ...summarizeTask(task, store),
               deliveries: store.listDeliveriesForTask(task.taskId),
               workspace_writes: store.listWorkspaceWrites({ taskId: task.taskId }),
               workspace_commands: store.listWorkspaceCommands({ taskId: task.taskId }),
@@ -871,7 +607,7 @@ export function createLocalMcpHandler({ store, config, log }) {
             jsonrpc: '2.0',
             id,
             result: toolOk({
-              ...summarizeTask(task),
+              ...summarizeTask(task, store),
               raw_result: task.rawResult,
               workspace_writes: store.listWorkspaceWrites({ taskId: task.taskId }),
               workspace_commands: store.listWorkspaceCommands({ taskId: task.taskId }),
@@ -889,7 +625,7 @@ export function createLocalMcpHandler({ store, config, log }) {
             id,
             result: toolOk({
               count: tasks.length,
-              tasks: tasks.map(summarizeTask),
+              tasks: tasks.map(t => summarizeTask(t, store)),
             }),
           };
         }
@@ -943,6 +679,9 @@ export function createLocalMcpHandler({ store, config, log }) {
               id,
               result: toolErr(`Cannot redeliver terminal task (${task.status}).`),
             };
+          }
+          if (!store.scheduler.canRedeliver(task.taskId)) {
+            return { jsonrpc: '2.0', id, result: toolErr('Task is waiting for admission or delivery is in progress.') };
           }
           const push = await pushTaskToSubscribers({ store, config, task, log });
           return {

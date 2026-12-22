@@ -1,3 +1,4 @@
+import { scanText, utf8Prefix } from './text-scan.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -312,14 +313,16 @@ function looksBinary(buffer) {
 function globToRegExp(glob) {
   const escaped = glob
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*\//g, '::GLOBSTAR_DIR::')
     .replace(/\*\*/g, '::DOUBLE_STAR::')
     .replace(/\*/g, '[^/]*')
     .replace(/\?/g, '[^/]')
+    .replace(/::GLOBSTAR_DIR::/g, '(?:.*/)?')
     .replace(/::DOUBLE_STAR::/g, '.*');
   return new RegExp(`^${escaped}$`, 'i');
 }
 
-function resolveSafeWriteTarget(workspaceRoot, relPath, { writeSubdir = null } = {}, config = {}) {
+export function resolveSafeWriteTarget(workspaceRoot, relPath, { writeSubdir = null } = {}, config = {}) {
   if (!relPath || typeof relPath !== 'string' || relPath.trim() === '') {
     throw new Error('rel_path is required.');
   }
@@ -399,7 +402,7 @@ function resolveSafeWriteTarget(workspaceRoot, relPath, { writeSubdir = null } =
   };
 }
 
-function atomicWriteBuffer(targetPath, realRoot, buf) {
+export function atomicWriteBuffer(targetPath, realRoot, buf, mode = null) {
   const parentDir = path.dirname(targetPath);
   fs.mkdirSync(parentDir, { recursive: true });
 
@@ -411,6 +414,7 @@ function atomicWriteBuffer(targetPath, realRoot, buf) {
   const tmpPath = path.join(realParent, `.mcpbridge.tmp.${crypto.randomBytes(8).toString('hex')}`);
   try {
     fs.writeFileSync(tmpPath, buf, { flag: 'wx' });
+    if (mode !== null && process.platform !== 'win32') fs.chmodSync(tmpPath, mode & 0o777);
     fs.renameSync(tmpPath, targetPath);
   } catch (err) {
     try {
@@ -636,190 +640,156 @@ export function workspaceListFiles(workspaceRoot, { relDir = '.', maxDepth = 3, 
   };
 }
 
-export function workspaceReadFile(workspaceRoot, { relPath, startLine = 1, endLine = null } = {}, config = {}) {
-  if (!relPath || typeof relPath !== 'string') {
-    throw new Error('rel_path is required.');
-  }
+export function workspaceReadFile(workspaceRoot, { relPath, startLine = 1, endLine = null, tailLines = null, deadline } = {}, config = {}) {
+  if (!relPath || typeof relPath !== 'string') throw new Error('rel_path is required.');
   const limits = config.readOnlyLimits || {};
   const maxBytes = limits.maxFileBytes || 262144;
   const maxLines = limits.maxLinesPerRead || 1500;
-
   const { realRoot, realTarget } = resolveSafePath(workspaceRoot, relPath, config);
-  if (isSensitiveFile(realTarget, config)) {
-    throw new Error('Access denied: reading sensitive credential/secret files is blocked.');
-  }
-
-  const stat = fs.statSync(realTarget);
-  if (!stat.isFile()) {
-    throw new Error(`Target is not a regular file: ${relPath}`);
-  }
-
-  const maxReadRaw = Math.max(maxBytes * 8, 4 * 1024 * 1024);
-  const fd = fs.openSync(realTarget, 'r');
-  let buffer;
-  let fileTruncatedOnRead = false;
-  try {
-    const toRead = Math.min(stat.size, maxReadRaw);
-    buffer = Buffer.alloc(toRead);
-    if (toRead > 0) {
-      fs.readSync(fd, buffer, 0, toRead, 0);
-    }
-    fileTruncatedOnRead = stat.size > maxReadRaw;
-  } finally {
-    fs.closeSync(fd);
-  }
-
-  if (looksBinary(buffer)) {
-    throw new Error(`Refusing to read binary file: ${relPath}`);
-  }
-
-  const text = buffer.toString('utf8');
-  const lines = text.split(/\r?\n/);
-  const totalLines = lines.length;
-
-  const start = Math.max(1, Number(startLine) || 1);
-  const requestedEnd = endLine ? Math.max(start, Number(endLine)) : start + maxLines - 1;
-  const effectiveEnd = Math.min(totalLines, start + maxLines - 1, requestedEnd);
-
+  if (isSensitiveFile(realTarget, config)) throw new Error('Access denied: reading sensitive credential/secret files is blocked.');
+  if (!fs.statSync(realTarget).isFile()) throw new Error('Target is not a regular file.');
+  const tail = tailLines != null;
+  const start = Math.max(1, Math.floor(Number(startLine) || 1));
+  const end = Math.min(start + maxLines - 1, endLine == null ? Infinity : Math.max(start, Number(endLine)));
+  const cap = tail ? Math.max(1, Math.min(maxLines, Math.floor(Number(tailLines) || 50))) : maxLines;
   const selected = [];
-  let bytesUsed = 0;
-  let truncatedByBytes = false;
-
-  for (let lineNo = start; lineNo <= effectiveEnd; lineNo += 1) {
-    const formatted = `${lineNo}: ${lines[lineNo - 1]}`;
-    const lineBytes = Buffer.byteLength(formatted, 'utf8') + 1;
-    if (bytesUsed + lineBytes > maxBytes && selected.length > 0) {
-      truncatedByBytes = true;
-      break;
+  let used = 0, clipped = false, full = false, omitted = false;
+  const meta = scanText(realTarget, {
+    hash: true, lineBytes: maxBytes, maxBytes: limits.maxScanBytes || 256 * 1024 * 1024,
+    deadline: deadline ?? Date.now() + 8000,
+  }, (line, no, overflow, last) => {
+    if (tail ? (last && !line && no > 1) : (full || no < start || no > end)) return;
+    let text = no + ': ' + line;
+    let bytes = Buffer.byteLength(text) + 1;
+    if (!tail && selected.length && used + bytes > maxBytes) {
+      full = true;
+      return;
     }
-    selected.push(formatted);
-    bytesUsed += lineBytes;
-  }
-
-  const actualEnd = selected.length > 0 ? start + selected.length - 1 : start - 1;
+    if (bytes > maxBytes || overflow) {
+      text = utf8Prefix(text, maxBytes - 1);
+      bytes = Buffer.byteLength(text) + 1;
+      clipped = true;
+    }
+    while (tail && selected.length && (selected.length >= cap || used + bytes > maxBytes)) {
+      omitted = true;
+      used -= selected.shift().bytes;
+    }
+    selected.push({ no, text, bytes });
+    used += bytes;
+  });
+  const actualEnd = selected.at(-1)?.no ?? start - 1;
+  const next = !tail && actualEnd < meta.totalLines ? actualEnd + 1 : null;
   return {
     path: toPosixRelative(realRoot, realTarget),
-    startLine: start,
+    startLine: selected[0]?.no ?? start,
     endLine: actualEnd,
-    totalLines,
-    fileBytes: stat.size,
-    truncated: truncatedByBytes || fileTruncatedOnRead || actualEnd < totalLines,
-    content: selected.join('\n'),
+    ...meta,
+    truncated: clipped || omitted || next != null,
+    lineTruncated: clipped,
+    nextStartLine: next,
+    content: selected.map(item => item.text).join('\n'),
   };
 }
 
 export function workspaceSearch(
   workspaceRoot,
-  { query, relDir = '.', glob = null, caseSensitive = false, regex = false, maxMatches = null } = {},
+  { query, relDir = '.', glob = null, caseSensitive = false, regex = false, maxMatches = null, cursor = null, filterLine } = {},
   config = {}
 ) {
-  if (!query || typeof query !== 'string') {
-    throw new Error('query is required.');
-  }
+  if (!query || typeof query !== 'string' || query.length > 2048) throw new Error('query is required (max 2048 characters).');
   const limits = config.readOnlyLimits || {};
   const matchCap = Math.max(1, Math.min(Number(maxMatches) || limits.maxSearchMatches || 500, limits.maxSearchMatches || 500));
   const maxFiles = limits.maxSearchFiles || 10000;
-  const maxFileBytes = limits.maxSearchFileBytes || 2097152;
-
+  const chunkBytes = limits.maxSearchFileBytes || 2097152;
+  const byteCap = limits.maxFileBytes || 262144;
+  const scanCap = limits.maxScanBytes || 256 * 1024 * 1024;
   const { realRoot, realTarget } = resolveSafePath(workspaceRoot, relDir, config);
-  if (!fs.statSync(realTarget).isDirectory()) {
-    throw new Error(`Search root is not a directory: ${relDir}`);
-  }
-
-  let matcher;
-  if (regex) {
-    matcher = new RegExp(query, caseSensitive ? '' : 'i');
-  } else {
-    const needle = caseSensitive ? query : query.toLowerCase();
-    matcher = {
-      test: (line) => (caseSensitive ? line : line.toLowerCase()).includes(needle),
-    };
-  }
-
+  if (!fs.statSync(realTarget).isDirectory()) throw new Error('Search root is not a directory.');
+  if (glob && (typeof glob !== 'string' || glob.length > 256)) throw new Error('Invalid glob.');
   const globRe = glob ? globToRegExp(glob) : null;
+  const pattern = regex ? new RegExp(query, caseSensitive ? '' : 'i') : null;
+  const needle = caseSensitive ? query : query.toLowerCase();
+  const test = filterLine || (pattern ? line => pattern.test(line)
+    : line => (caseSensitive ? line : line.toLowerCase()).includes(needle));
   const matches = [];
-  let filesScanned = 0;
-  let truncated = false;
-
-  function scanDir(currentDir) {
-    if (matches.length >= matchCap || filesScanned >= maxFiles) {
-      truncated = true;
-      return;
-    }
-    let dirItems;
+  const skipped = {};
+  const skip = reason => { skipped[reason] = (skipped[reason] || 0) + 1; };
+  const encode = (file, line) => Buffer.from(JSON.stringify([file, line])).toString('base64url');
+  let resume = null;
+  if (cursor != null) {
+    if (typeof cursor !== 'string' || cursor.length > 8192) throw new Error('Invalid cursor.');
+    try { resume = JSON.parse(Buffer.from(cursor, 'base64url')); } catch { throw new Error('Invalid cursor.'); }
+    if (!Array.isArray(resume) || typeof resume[0] !== 'string' || !Number.isSafeInteger(resume[1]) || resume[1] < 1) throw new Error('Invalid cursor.');
+  }
+  const deadline = Date.now() + 8000;
+  let filesScanned = 0, scannedBytes = 0, outputBytes = 0, entries = 0;
+  let stopped = false, nextCursor = null;
+  function scanDir(current, depth) {
+    if (depth > 64) { skip('depth'); return; }
+    const children = [];
     try {
-      dirItems = fs.readdirSync(currentDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    dirItems.sort((a, b) => a.name.localeCompare(b.name));
-
-    for (const item of dirItems) {
-      if (matches.length >= matchCap || filesScanned >= maxFiles) {
-        truncated = true;
-        return;
-      }
-      const fullPath = path.join(currentDir, item.name);
-      let realItem;
+      const dir = fs.opendirSync(current);
       try {
-        realItem = fs.realpathSync(fullPath);
-      } catch {
-        continue;
-      }
-      if (!isPathInside(realRoot, realItem)) continue;
-
-      let st;
-      try {
-        st = fs.statSync(realItem);
-      } catch {
-        continue;
-      }
-
-      if (st.isDirectory()) {
-        if (DEFAULT_IGNORED_DIRS.has(item.name)) continue;
-        scanDir(realItem);
-      } else if (st.isFile()) {
-        if (isSensitiveFile(realItem, config)) continue;
-        if (st.size > maxFileBytes) continue;
-
-        const relPosix = toPosixRelative(realRoot, realItem);
-        if (globRe && !globRe.test(relPosix) && !globRe.test(item.name)) continue;
-
-        filesScanned += 1;
-        let buf;
-        try {
-          buf = fs.readFileSync(realItem);
-        } catch {
-          continue;
+        let item;
+        while ((item = dir.readSync())) {
+          if (++entries > 100000 || Date.now() > deadline) { skip('directoryBudget'); stopped = true; break; }
+          children.push(item);
         }
-        if (looksBinary(buf)) continue;
-
-        const lines = buf.toString('utf8').split(/\r?\n/);
-        for (let i = 0; i < lines.length; i += 1) {
-          if (matcher.test(lines[i])) {
-            matches.push({
-              path: relPosix,
-              line: i + 1,
-              text: lines[i].slice(0, 300),
-            });
-            if (matches.length >= matchCap) {
-              truncated = true;
-              return;
-            }
+      } finally { dir.closeSync(); }
+    } catch { skip('unreadableDirectory'); return; }
+    children.sort((a,b) => a.name.localeCompare(b.name));
+    for (const item of children) {
+      if (stopped) return;
+      if (Date.now() > deadline) { skip('timeBudget'); stopped = true; return; }
+      const file = path.join(current, item.name);
+      if (item.isSymbolicLink()) { skip('symlink'); continue; }
+      if (item.isDirectory() && DEFAULT_IGNORED_DIRS.has(item.name)) continue;
+      const rel = toPosixRelative(realRoot, file);
+      if (item.isFile() && globRe && !globRe.test(rel) && !globRe.test(item.name)) continue;
+      if (item.isFile() && isSensitiveFile(file, config)) continue;
+      if (item.isFile() && resume && rel !== resume[0]) continue;
+      try {
+        const real = fs.realpathSync(file);
+        if (!isPathInside(realRoot, real) || normalizeForCompare(real) !== normalizeForCompare(file)) { skip('symlink'); continue; }
+        if (item.isDirectory()) { scanDir(real, depth + 1); continue; }
+        if (!item.isFile()) continue;
+        const from = resume?.[1] ?? 1;
+        resume = null;
+        const size = fs.statSync(real).size;
+        if (size > scanCap) { skip('fileTooLarge'); continue; }
+        if (filesScanned >= maxFiles || scannedBytes + size > scanCap) {
+          nextCursor = encode(rel, from);
+          stopped = true;
+          return;
+        }
+        filesScanned++;
+        scannedBytes += size;
+        scanText(real, { chunkBytes, maxBytes: size, lineBytes: Math.min(chunkBytes, 1024 * 1024), deadline }, (line, no, overflow) => {
+          if (no < from) return;
+          if (overflow) skip('longLine');
+          const hit = test(line);
+          if (!hit) return;
+          const row = { path: rel, line: no, text: line.slice(0, 300), ...(typeof hit === 'object' ? hit : {}) };
+          const bytes = Buffer.byteLength(JSON.stringify(row));
+          if (matches.length >= matchCap || outputBytes + bytes > byteCap) {
+            if (!matches.length) skip('outputBudget');
+            else nextCursor = encode(rel, no);
+            stopped = true;
+            return true;
           }
-        }
+          matches.push(row);
+          outputBytes += bytes;
+        });
+      } catch (err) {
+        skip(/binary file/.test(err.message) ? 'binary' : /time limit/.test(err.message) ? 'timeBudget' : 'unreadableFile');
       }
     }
   }
-
-  scanDir(realTarget);
-  return {
-    query,
-    baseDir: toPosixRelative(realRoot, realTarget),
-    filesScanned,
-    matches,
-    truncated,
-  };
+  scanDir(realTarget, 0);
+  if (resume) throw new Error('Cursor no longer matches the search scope. Restart search.');
+  const skippedCount = Object.values(skipped).reduce((a, b) => a + b, 0);
+  const complete = !stopped && !skippedCount;
+  return { query, baseDir: toPosixRelative(realRoot, realTarget), filesScanned, matches, truncated: !complete, complete, skippedCount, skipped, nextCursor };
 }
 
 export function workspaceReadMedia(workspaceRoot, { relPath } = {}, config = {}) {

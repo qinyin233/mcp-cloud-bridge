@@ -8,12 +8,12 @@ credentials-file: ./cloudflared/YOUR_TUNNEL_UUID.json
 ingress:
   # Add one exact ingress rule per enabled provider in config.json:
   - hostname: bridge.example.com
-    path: ^/openai/REPLACE_WITH_64_HEX_OPENAI_SECRET/mcp$
+    path: ^/provider_a/REPLACE_WITH_64_HEX_PROVIDER_A_SECRET/mcp$
     service: http://127.0.0.1:18766
 
-  # Example second provider (enable providers.claude.enabled=true in config.json first):
+  # Enable providers.provider_b.enabled in config.json before routing a second provider.
   # - hostname: bridge.example.com
-  #   path: ^/claude/REPLACE_WITH_64_HEX_CLAUDE_SECRET/mcp$
+  #   path: ^/provider_b/REPLACE_WITH_64_HEX_PROVIDER_B_SECRET/mcp$
   #   service: http://127.0.0.1:18766
 
   # Default catch-all returns 404 before reaching Node.js

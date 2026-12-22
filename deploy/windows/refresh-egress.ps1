@@ -1,7 +1,7 @@
 # Run with PowerShell 7. Public vendor egress feeds only. Never sends bridge credentials.
 $ErrorActionPreference = 'Stop'
 $file = Join-Path (Split-Path -Parent $PSScriptRoot) 'egress.json'
-$old = Get-Content -Raw -LiteralPath $file | ConvertFrom-Json
+$old = Get-Content -Raw -LiteralPath $file | ConvertFrom-Json -AsHashtable
 $op = Invoke-RestMethod -Uri 'https://openai.com/chatgpt-connectors.json' -MaximumRedirection 0 -TimeoutSec 30
 $gr = Invoke-RestMethod -Uri 'https://cursor.com/docs/ips.json' -MaximumRedirection 0 -TimeoutSec 30
 $openai = @($op.prefixes | ForEach-Object { $_.ipv4Prefix; $_.ipv6Prefix } | Where-Object { $_ } | Sort-Object -Unique)
@@ -9,8 +9,13 @@ $grok = @($gr.cloudAgents.PSObject.Properties.Value | ForEach-Object { $_ } | So
 if ($openai.Count -ne $op.prefixes.Count -or $gr.version -ne 1) { throw 'Unexpected feed format' }
 # Anthropic publishes connector CIDRs in docs separately from a JSON feed:
 # https://platform.claude.com/docs/en/api/ip-addresses
-$next = [ordered]@{ openai = $openai; claude = @($old.claude); grok = $grok }
-foreach ($name in $next.Keys) {
+# Preserve manually managed entries, including custom IPv6 ranges.
+$next = [ordered]@{}
+foreach ($key in $old.psbase.Keys) { $next[$key] = $old[$key] }
+$next['openai'] = $openai
+$next['grok'] = $grok
+foreach ($name in @('openai', 'claude', 'grok')) {
+  if (-not $next.Contains($name)) { continue }
   $list = $next[$name]
   if ($list.Count -lt 1 -or $list.Count -lt ($old.$name.Count / 2)) { throw "Review unexpected shrink: $name" }
   foreach ($cidr in $list) {

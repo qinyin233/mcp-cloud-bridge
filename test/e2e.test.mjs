@@ -401,10 +401,10 @@ test('Cross-platform exec, bridge_cancel live kill, two-layer bridge_followup, a
     localPort: 0,
     remotePort: 0,
     dbPath: ':memory:',
-    defaultProvider: 'openai',
+    defaultProvider: 'provider_a',
     localTokens: { test: localToken },
     providers: {
-      openai: { enabled: true, secret: providerSecret, allowedWebhookHosts: ['connectors.api.openai.com'] },
+      provider_a: { enabled: true, secret: providerSecret, allowedWebhookHosts: ['hooks-a.example.com'] },
     },
     allowedWorkspaceRoots: [tmpRoot],
     allowWorkspaceWrite: true,
@@ -417,7 +417,7 @@ test('Cross-platform exec, bridge_cancel live kill, two-layer bridge_followup, a
   t.after(() => bridge.stop());
 
   const localUrl = `http://127.0.0.1:${addrs.local.port}/local/mcp`;
-  const remoteUrl = `http://127.0.0.1:${addrs.remote.port}/openai/${providerSecret}/mcp`;
+  const remoteUrl = `http://127.0.0.1:${addrs.remote.port}/provider_a/${providerSecret}/mcp`;
 
   for (const eventName of ['local_task.created', 'local_task.cancelled']) {
     const sub = await postJson(remoteUrl, {
@@ -604,9 +604,9 @@ test('Native TLS mode on remotePort works end-to-end while localPort stays plain
     localPort: 0,
     remotePort: 0,
     dbPath: ':memory:',
-    defaultProvider: 'openai',
+    defaultProvider: 'provider_a',
     localTokens: { test: localToken },
-    providers: { openai: { enabled: true, secret, allowedWebhookHosts: [] } },
+    providers: { provider_a: { enabled: true, secret, allowedWebhookHosts: [] } },
     remoteTls: { enabled: true, certPath, keyPath, minVersion: 'TLSv1.2' },
     security: { expectedPublicHost: '', trustLocalProxy: false },
     log: () => {},
@@ -621,7 +621,7 @@ test('Native TLS mode on remotePort works end-to-end while localPort stays plain
       {
         hostname: '127.0.0.1',
         port: addrs.remote.port,
-        path: `/openai/${secret}/mcp`,
+        path: `/provider_a/${secret}/mcp`,
         method: 'POST',
         rejectUnauthorized: false,
         headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },

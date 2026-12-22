@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { buildCheckpoint, continuationViolation, mergeHandoff, safeCheckpoint } from './continuation.mjs';
 
 export class BridgeStore {
   constructor(dbPath) {
@@ -54,6 +55,7 @@ export class BridgeStore {
         write_subdir TEXT,
         continuation_mode TEXT,
         checkpoint_json TEXT,
+        handoff_json TEXT,
         attachments_json TEXT NOT NULL DEFAULT '[]',
         metadata_json TEXT NOT NULL DEFAULT '{}',
         required_model TEXT NOT NULL,
@@ -111,6 +113,8 @@ export class BridgeStore {
       CREATE TABLE IF NOT EXISTS workspace_commands (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         task_id TEXT NOT NULL,
+        write_version TEXT,
+        start_order INTEGER,
         rel_cwd TEXT NOT NULL,
         command TEXT NOT NULL,
         exit_code INTEGER,
@@ -123,6 +127,24 @@ export class BridgeStore {
 
       CREATE INDEX IF NOT EXISTS idx_workspace_commands_task
         ON workspace_commands (task_id, id DESC);
+
+      CREATE TABLE IF NOT EXISTS task_acceptance (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+        criteria TEXT NOT NULL,
+        starts INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS acceptance_attempts (
+        task_id TEXT NOT NULL REFERENCES task_acceptance(task_id) ON DELETE CASCADE,
+        attempt INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        raw_result TEXT,
+        evidence TEXT NOT NULL,
+        repair INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(task_id, attempt)
+      );
 
       CREATE TABLE IF NOT EXISTS security_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -138,6 +160,9 @@ export class BridgeStore {
     `);
 
     // Non-destructive column migration for pre-existing DB files
+    const commandCols = this.db.prepare('PRAGMA table_info(workspace_commands)').all().map((c) => c.name);
+    if (!commandCols.includes('write_version')) this.db.exec('ALTER TABLE workspace_commands ADD COLUMN write_version TEXT');
+    if (!commandCols.includes('start_order')) this.db.exec('ALTER TABLE workspace_commands ADD COLUMN start_order INTEGER');
     const taskCols = new Set(
       this.db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name)
     );
@@ -167,6 +192,9 @@ export class BridgeStore {
     if (!taskCols.has('checkpoint_json')) {
       this.db.exec('ALTER TABLE tasks ADD COLUMN checkpoint_json TEXT;');
     }
+    if (!taskCols.has('handoff_json')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN handoff_json TEXT;');
+    }
     if (!taskCols.has('attachments_json')) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';");
     }
@@ -177,6 +205,22 @@ export class BridgeStore {
       this.db.exec('ALTER TABLE tasks ADD COLUMN reused_subagent INTEGER;');
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks (session_id, created_at ASC);');
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS task_groups (
+        group_id TEXT PRIMARY KEY, provider TEXT NOT NULL, max_parallel INTEGER NOT NULL,
+        created_at TEXT NOT NULL, cancelled_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS task_group_members (
+        group_id TEXT NOT NULL REFERENCES task_groups(group_id), member_key TEXT NOT NULL,
+        task_id TEXT UNIQUE NOT NULL REFERENCES tasks(task_id), depends_json TEXT NOT NULL,
+        PRIMARY KEY (group_id, member_key)
+      );
+      CREATE TABLE IF NOT EXISTS task_queue (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(task_id),
+        state TEXT NOT NULL CHECK(state IN ('waiting','sending','ready')), reason TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_queue_state ON task_queue(state);
+    `);
   }
 
   close() {
@@ -257,6 +301,7 @@ export class BridgeStore {
 
   recordWorkspaceCommand({
     taskId,
+    writeVersion = null,
     relCwd = '.',
     command,
     exitCode = null,
@@ -268,10 +313,12 @@ export class BridgeStore {
     const now = new Date().toISOString();
     this.db.prepare(`
       INSERT INTO workspace_commands (
-        task_id, rel_cwd, command, exit_code, timed_out, duration_ms, stdout_preview, stderr_preview, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        task_id, write_version, start_order, rel_cwd, command, exit_code, timed_out, duration_ms, stdout_preview, stderr_preview, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       taskId,
+      writeVersion?.version ?? null,
+      writeVersion?.order ?? null,
       relCwd,
       String(command || '').slice(0, 1000),
       exitCode,
@@ -433,6 +480,9 @@ export class BridgeStore {
   }) {
     const now = new Date().toISOString();
     const taskId = `task_${crypto.randomUUID().replace(/-/g, '')}`;
+    if (parentTaskId && this.taskProvider(parentTaskId) !== provider) {
+      throw new Error('Task parent unavailable for provider.');
+    }
     const resolvedSessionId = sessionId || `sess_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
     const submitToken = `stk_${crypto.randomBytes(24).toString('base64url')}`;
     this.db.prepare(`
@@ -455,7 +505,7 @@ export class BridgeStore {
       allowExec ? 1 : 0,
       writeSubdir,
       continuationMode,
-      checkpoint ? JSON.stringify(checkpoint) : null,
+      checkpoint ? JSON.stringify(safeCheckpoint(checkpoint, continuationMode)) : null,
       JSON.stringify(Array.isArray(attachments) ? attachments : []),
       JSON.stringify(metadata || {}),
       requiredModel,
@@ -519,36 +569,8 @@ export class BridgeStore {
     return row ? this._formatTask(row) : null;
   }
 
-  buildSessionCheckpoint(sessionId) {
-    const turns = this.listTasksBySession(sessionId);
-    let lastSubagentName = null;
-    for (const t of turns) {
-      if (t.subagentName) lastSubagentName = t.subagentName;
-    }
-    const recent = turns.slice(-5);
-    return {
-      session_id: sessionId,
-      turn_count: turns.length,
-      target_subagent_name: lastSubagentName,
-      prior_turns: recent.map((t) => ({
-        task_id: t.taskId,
-        status: t.status,
-        created_at: t.createdAt,
-        completed_at: t.completedAt,
-        subagent_name: t.subagentName,
-        reused_subagent: t.reusedSubagent,
-        prompt_summary: String(t.prompt || '').slice(0, 1200),
-        result_summary: String(t.rawResult || t.error || '').slice(0, 4000),
-        files_written: this.listWorkspaceWrites({ taskId: t.taskId, limit: 50 }).map(
-          (w) => `${w.action}:${w.rel_path}`
-        ),
-        commands_run: this.listWorkspaceCommands({ taskId: t.taskId, limit: 30 }).map((c) => ({
-          command: String(c.command || '').slice(0, 200),
-          exit_code: c.exit_code,
-          timed_out: c.timed_out,
-        })),
-      })),
-    };
+  buildSessionCheckpoint(sessionId, parentTaskId = null, provider = null) {
+    return buildCheckpoint(this.db, sessionId, parentTaskId, provider);
   }
 
   markTaskDispatched(taskId) {
@@ -565,6 +587,7 @@ export class BridgeStore {
     this.db.prepare(`
       UPDATE tasks SET status = 'claimed', claimed_at = COALESCE(claimed_at, ?), updated_at = ?
       WHERE task_id = ? AND provider = ? AND status IN ('queued','dispatched')
+        AND NOT EXISTS (SELECT 1 FROM task_queue q WHERE q.task_id = tasks.task_id AND q.state='waiting')
     `).run(now, now, taskId, provider);
     // Only the owner can retry an active claim.
     const row = this.db.prepare(`
@@ -574,7 +597,7 @@ export class BridgeStore {
     return row ? this._formatTask(row) : null;
   }
 
-  updateTaskProgress({ taskId, submitToken, note, actualModel = null, actualEffort = null, subagentName = null }) {
+  updateTaskProgress({ taskId, submitToken, note, actualModel = null, actualEffort = null, subagentName = null, handoff = null }) {
     const task = this.getTask(taskId);
     if (!task) return { ok: false, error: 'Task not found.' };
     if (!task.submitToken || !timingSafeEqualStr(task.submitToken, submitToken)) {
@@ -583,17 +606,21 @@ export class BridgeStore {
     if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') {
       return { ok: false, error: `Task is already terminal (${task.status}).` };
     }
+    let merged;
+    try { merged = mergeHandoff(task.handoff, handoff); }
+    catch (err) { return { ok: false, error: err.message }; }
     const now = new Date().toISOString();
     const info = this.db.prepare(`
       UPDATE tasks
       SET status = 'running',
-          progress_note = ?,
+          progress_note = COALESCE(?, progress_note),
+          handoff_json = ?,
           actual_model = COALESCE(?, actual_model),
           actual_effort = COALESCE(?, actual_effort),
           subagent_name = COALESCE(?, subagent_name),
           updated_at = ?
       WHERE task_id = ? AND status IN ('claimed','running') AND submit_token = ?
-    `).run(note, actualModel, actualEffort, subagentName, now, taskId, submitToken);
+    `).run(note ?? null, merged ? JSON.stringify(merged) : null, actualModel, actualEffort, subagentName, now, taskId, submitToken);
     if (!info.changes) return { ok: false, error: 'Task unavailable.' };
     return { ok: true, task: this.getTask(taskId) };
   }
@@ -608,6 +635,7 @@ export class BridgeStore {
     submittedBy = null,
     subagentName = null,
     reusedSubagent = null,
+    handoff = null,
     error = null,
   }) {
     const task = this.getTask(taskId);
@@ -634,7 +662,11 @@ export class BridgeStore {
       return { accepted: false, error: 'Invalid submit_token.' };
     }
     if (!['completed','failed'].includes(status)) return { accepted: false, error: 'Invalid status.' };
-    const normalizedStatus = status;
+    let merged;
+    try { merged = mergeHandoff(task.handoff, handoff); }
+    catch (err) { return { accepted: false, error: err.message }; }
+    const violation = status === 'completed' ? continuationViolation(task, subagentName, reusedSubagent) : null;
+    const normalizedStatus = violation ? 'failed' : status;
     const warnings = [];
     const requireSpecificModel = Boolean(task.requiredModel && task.requiredModel !== 'auto');
     const requireSpecificEffort = Boolean(task.requiredEffort && task.requiredEffort !== 'auto');
@@ -655,14 +687,11 @@ export class BridgeStore {
       } else if (!submitterValid) {
         warnings.push(`Unexpected submitted_by="${submittedBy ?? 'unspecified'}"; expected "subagent", "remote_agent", or "parent_verbatim".`);
       }
-      if (task.continuationMode === 'require_reuse' && reusedSubagent === false) {
-        warnings.push('Continuation policy required reusing the original remote session/subagent, but reused_subagent=false was reported.');
-      }
     }
 
-    const reuseViolation = normalizedStatus === 'completed' && task.continuationMode === 'require_reuse' && reusedSubagent === false;
+    if (violation) warnings.push(violation);
     const policyOk = normalizedStatus === 'completed'
-      ? (modelMatched && effortMatched && submitterValid && !reuseViolation)
+      ? (modelMatched && effortMatched && submitterValid)
       : false;
     const policyWarning = warnings.length > 0 ? warnings.join(' ') : null;
 
@@ -677,6 +706,7 @@ export class BridgeStore {
           submitted_by = ?,
           subagent_name = COALESCE(?, subagent_name),
           reused_subagent = ?,
+          handoff_json = ?,
           error = ?,
           policy_ok = ?,
           policy_warning = ?,
@@ -691,7 +721,8 @@ export class BridgeStore {
       submittedBy,
       subagentName,
       reusedVal,
-      error,
+      merged ? JSON.stringify(merged) : null,
+      violation || error,
       policyOk ? 1 : 0,
       policyWarning,
       now,
@@ -759,6 +790,7 @@ export class BridgeStore {
   }
 
   _notifyTaskDone(taskId, task) {
+    this.scheduler?.notify(taskId);
     const set = this.waiters.get(taskId);
     if (!set) return;
     for (const entry of Array.from(set)) {
@@ -800,7 +832,7 @@ export class BridgeStore {
     }
     let checkpoint = null;
     try {
-      checkpoint = row.checkpoint_json ? JSON.parse(row.checkpoint_json) : null;
+      checkpoint = row.checkpoint_json ? safeCheckpoint(JSON.parse(row.checkpoint_json), row.continuation_mode) : null;
     } catch {
       checkpoint = null;
     }
@@ -824,6 +856,7 @@ export class BridgeStore {
       writeSubdir: row.write_subdir || null,
       continuationMode: row.continuation_mode || null,
       checkpoint,
+      handoff: row.handoff_json ? JSON.parse(row.handoff_json) : null,
       attachments,
       metadata,
       requiredModel: row.required_model,

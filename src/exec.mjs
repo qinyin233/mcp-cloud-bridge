@@ -1,3 +1,4 @@
+import { OutputTail } from './exec-output.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -165,6 +166,10 @@ function killProcessTree(pid) {
 
 const activeProcsByTask = new Map();
 
+export function hasActiveCommands(taskId) {
+  return Boolean(activeProcsByTask.get(taskId)?.size);
+}
+
 function registerActiveProc(taskId, entry) {
   if (!taskId) return;
   let set = activeProcsByTask.get(taskId);
@@ -183,23 +188,32 @@ function unregisterActiveProc(taskId, entry) {
   if (set.size === 0) activeProcsByTask.delete(taskId);
 }
 
-export async function cancelTaskCommands(taskId) {
-  const set = activeProcsByTask.get(taskId);
-  if (!set || set.size === 0) return 0;
-  const entries = Array.from(set);
-  await Promise.all(
-    entries.map((entry) => {
-      entry.cancelled = true;
-      return killProcessTree(entry.pid).catch(() => {});
-    })
-  );
-  return entries.length;
+// All synchronous and asynchronous commands reserve a slot before any await.
+// A terminal task drops its buffered logs, while an explicit pause can retain them.
+export const backgroundJobsByTask = new Map();
+
+export async function cancelTaskCommands(taskId, { preserveJobs = false } = {}) {
+  const active = [...(activeProcsByTask.get(taskId) || [])];
+  if (!preserveJobs) backgroundJobsByTask.delete(taskId);
+  await Promise.allSettled(active.map(entry => entry.stop()));
+  return active.length;
 }
 
-export async function runWorkspaceCommand(
+export async function shutdownCommands() {
+  const tasks = new Set([...activeProcsByTask.keys(), ...backgroundJobsByTask.keys()]);
+  await Promise.all([...tasks].map(taskId => cancelTaskCommands(taskId)));
+}
+
+export async function runWorkspaceCommand(workspaceRoot, options, config) {
+  return startWorkspaceCommand(workspaceRoot, options, config).done;
+}
+
+export function startWorkspaceCommand(
   workspaceRoot,
   {
     taskId = null,
+    background = false,
+    stdin = false,
     command,
     relCwd = '.',
     timeoutSeconds = null,
@@ -214,10 +228,13 @@ export async function runWorkspaceCommand(
   const limits = config.execLimits || {};
   const maxCommands = Number(limits.maxCommandsPerTask) || 100;
   const defaultTimeout = Number(limits.defaultTimeoutSeconds) || 120;
-  const maxTimeout = Number(limits.maxTimeoutSeconds) || 900;
-  const maxOutputBytes = Number(limits.maxOutputBytes) || 131072;
+  const maxTimeout = background
+    ? Math.min(86400, Number(limits.maxJobTimeoutSeconds) || 3600)
+    : Number(limits.maxTimeoutSeconds) || 900;
+  const configuredBytes = Number(limits.maxOutputBytes) || 131072;
+  const maxOutputBytes = background ? Math.max(1, Math.min(262144, configuredBytes)) : configuredBytes;
 
-  if (currentCommandCount >= maxCommands) {
+  if (currentCommandCount + (activeProcsByTask.get(taskId)?.size || 0) >= maxCommands) {
     throw new Error(`Execution rejected: task reached maximum command limit (${maxCommands}).`);
   }
 
@@ -255,91 +272,90 @@ export async function runWorkspaceCommand(
     shellArgs = ['-lc', command];
   }
 
+  const secrets = [...(config.redactions || []), ...redactSecrets].filter(Boolean);
   const startedAt = Date.now();
+  const child = spawn(shellExe, shellArgs, {
+    cwd: cwdPath,
+    env: safeEnv,
+    windowsHide: true,
+    detached: process.platform !== 'win32',
+    stdio: [stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+  });
 
-  return new Promise((resolve, reject) => {
-    const child = spawn(shellExe, shellArgs, {
-      cwd: cwdPath,
-      env: safeEnv,
-      windowsHide: true,
-      detached: process.platform !== 'win32',
-      stdio: ['ignore', 'pipe', 'pipe'],
+  // Keep the legacy synchronous response format. Async reads use a tail
+  // buffer so a failed build's final diagnostic survives a long preamble.
+  const capture = (pipe) => {
+    if (background) {
+      const log = new OutputTail(maxOutputBytes, secrets);
+      pipe.on('data', chunk => log.write(chunk));
+      return log;
+    }
+    const chunks = [];
+    let bytes = 0;
+    pipe.on('data', chunk => {
+      const free = maxOutputBytes - bytes;
+      if (free > 0) chunks.push(chunk.subarray(0, free));
+      bytes += chunk.length;
     });
-
-    const stdoutChunks = [];
-    const stderrChunks = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let stdoutTruncated = false;
-    let stderrTruncated = false;
-    let timedOut = false;
-    let settled = false;
-
-    const appendBounded = (chunks, currentBytes, chunk, isStdout) => {
-      if (currentBytes >= maxOutputBytes) {
-        if (isStdout) stdoutTruncated = true;
-        else stderrTruncated = true;
-        return currentBytes;
-      }
-      const remaining = maxOutputBytes - currentBytes;
-      if (chunk.length > remaining) {
-        chunks.push(chunk.subarray(0, remaining));
-        if (isStdout) stdoutTruncated = true;
-        else stderrTruncated = true;
-        return maxOutputBytes;
-      }
-      chunks.push(chunk);
-      return currentBytes + chunk.length;
+    return {
+      end() {},
+      read: () => ({
+        text: redactText(Buffer.concat(chunks).toString('utf8'), secrets),
+        truncated: bytes > maxOutputBytes,
+      }),
     };
-
-    child.stdout?.on('data', (chunk) => {
-      stdoutBytes = appendBounded(stdoutChunks, stdoutBytes, chunk, true);
-    });
-    child.stderr?.on('data', (chunk) => {
-      stderrBytes = appendBounded(stderrChunks, stderrBytes, chunk, false);
-    });
-
-    const procEntry = { pid: child.pid, cancelled: false };
-    registerActiveProc(taskId, procEntry);
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killProcessTree(child.pid).catch(() => {});
-    }, effectiveTimeoutMs);
-
-    child.on('error', (err) => {
+  };
+  const stdout = capture(child.stdout);
+  const stderr = capture(child.stderr);
+  let timedOut = false;
+  let cancelled = false;
+  let closed = false;
+  let spawnFailed = false;
+  let stopping;
+  function stop(timeout = false) {
+    if (!closed && !stopping) {
+      timedOut = timeout;
+      cancelled = !timeout;
+      stopping = killProcessTree(child.pid);
+    }
+    return handle.done;
+  }
+  const handle = {
+    stdout, stderr, stop, stdin: child.stdin,
+    timeout_seconds: effectiveTimeoutSec, startedAt,
+  };
+  // The process can close its pipe before a pending write completes.
+  child.stdin?.on('error', () => child.stdin.destroy());
+  registerActiveProc(taskId, handle);
+  handle.done = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { stop(true); }, effectiveTimeoutMs);
+    child.once('error', () => { spawnFailed = true; });
+    child.once('close', (code, signal) => {
+      closed = true;
       clearTimeout(timer);
-      unregisterActiveProc(taskId, procEntry);
-      if (settled) return;
-      settled = true;
-      reject(new Error(`Failed to spawn command: ${err.message}`));
-    });
-
-    child.on('close', (code, signal) => {
-      clearTimeout(timer);
-      unregisterActiveProc(taskId, procEntry);
-      if (settled) return;
-      settled = true;
-      const durationMs = Date.now() - startedAt;
-      const rawStdout = Buffer.concat(stdoutChunks).toString('utf8');
-      const rawStderr = Buffer.concat(stderrChunks).toString('utf8');
-      const secrets = [...(config.redactions || []), ...(Array.isArray(redactSecrets) ? redactSecrets : [])].filter(Boolean);
+      unregisterActiveProc(taskId, handle);
+      stdout.end();
+      stderr.end();
+      if (spawnFailed && !background) return reject(new Error('Failed to spawn command.'));
+      const out = stdout.read({ tail_bytes: 500 });
+      const err = stderr.read({ tail_bytes: 500 });
       resolve({
         cwd: relPosix,
         shell: shellInfo.exe,
         shell_version: shellInfo.version,
         command: redactText(command, secrets),
-        exit_code: (timedOut || procEntry.cancelled) ? null : (typeof code === 'number' ? code : null),
+        exit_code: (timedOut || cancelled || spawnFailed) ? null : (typeof code === 'number' ? code : null),
         signal: signal || null,
         timed_out: timedOut,
-        cancelled: procEntry.cancelled,
+        cancelled,
         timeout_seconds: effectiveTimeoutSec,
-        duration_ms: durationMs,
-        stdout: redactText(rawStdout, secrets),
-        stderr: redactText(rawStderr, secrets),
-        stdout_truncated: stdoutTruncated,
-        stderr_truncated: stderrTruncated,
+        duration_ms: Date.now() - startedAt,
+        stdout: out.text,
+        stderr: spawnFailed ? 'Failed to spawn command.' : err.text,
+        stdout_truncated: out.truncated,
+        stderr_truncated: err.truncated,
       });
     });
   });
+  return handle;
 }

@@ -7,7 +7,7 @@
 [![Dependencies](https://img.shields.io/badge/dependencies-0-blue)](#highlights)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
 
-A **zero-dependency, dual-port local MCP bridge** that connects local AI coding agents (Claude Code, Codex CLI, Cursor, VS Code, Windsurf, Cline, etc.) to **remote cloud AI agents** via **MCP Events (`2026-07-28`)**—turning cloud-hosted AI agents into secure, event-driven local subagents with scoped workspace read/write/exec access, two-layer session continuation, and multimodal transfer.
+A **zero-dependency, dual-port local MCP bridge** that connects local coding agents to **remote cloud agents** through **MCP Events (`2026-07-28`)**. A local client can dispatch work, guide a running worker, review its changes and collect its verbatim result.
 
 ---
 
@@ -17,15 +17,15 @@ Most remote MCP setups only let a cloud agent passively wait for a user to promp
 
 ```mermaid
 flowchart LR
-    Local["Local AI Agents\n(Claude Code / Codex / Cursor / VS Code / etc.)"]
+    Local["Local MCP clients"]
     subgraph LocalHost["Local Machine (127.0.0.1 Only)"]
         P1["Port 18765 (/local/mcp)\nPer-Client Bearer Auth\nNEVER Tunneled"]
-        Core["mcp-cloud-bridge\nSQLite State · Sandbox · Audit"]
+        Core["mcp-cloud-bridge\nSQLite State · Workspace Tools · Audit"]
         P2["Port 18766 (/<provider>/<secret>/mcp)\nEgress IP + Provider Secret"]
         CF["cloudflared / Reverse Proxy"]
     end
     WAF["Cloudflare WAF\nPer-Provider Egress CIDR Allowlist"]
-    Cloud["Remote Cloud AI Agents\n(OpenAI / Claude / Grok / Custom MCP)"]
+    Cloud["Remote agents with MCP Events"]
 
     Local <-->|"Loopback HTTP + Bearer"| P1
     P1 <--> Core
@@ -40,11 +40,9 @@ flowchart LR
 ## Highlights
 
 - **Zero third-party dependencies**: Pure Node.js (`>= 22.5.0`, built-in `node:sqlite`, native `fetch`, `node:crypto`).
-- **Vendor-neutral & multi-provider**: Configure any number of remote providers under `providers.<name>` (`openai`, `claude`, `grok`, or custom slugs)—each with its own secret, route, egress CIDR allowlist, webhook host allowlist, and isolated task/subscription namespace.
+- **Vendor-neutral routing** gives each configured `providers.<name>` its own secret, route, egress and webhook allowlists, tasks and subscriptions.
 - **Least-privilege capability presets**: Local agents choose `mode: "readonly"` (default), `"write"` (optional `write_subdir` confinement), or `"full"` (read/write + local command execution) per task.
-- **Two-layer session continuation (`bridge_followup`)**:
-  - **Layer 1**: Reuses a remote worker/subagent by its persisted handle (`subagent_name`) with a fresh `task_id` and `submit_token` (never overwriting prior results).
-  - **Layer 2**: Automatic token-free SQLite checkpoint fallback if the remote worker session expired.
+- **Two-layer session continuation** uses a recorded worker handle when available. A replacement worker can resume from a bounded SQLite checkpoint.
 - **Soft circuit-breaker & live cancellation (`bridge_cancel`)**: Atomically revokes task permissions, kills running local command process trees (`taskkill /T /F` on Windows, process group `SIGKILL` on Unix), and emits a signed `local_task.cancelled` webhook.
 - **Bidirectional multimodal support**: Pass images, PDFs, or audio via `attachments` on dispatch/follow-up, or let remote agents call `workspace_read_media` / `workspace_write_media` (up to 10 MiB per file, 24 MiB HTTP body).
 - **Hardened by default (Defense in Depth)**:
@@ -56,6 +54,70 @@ flowchart LR
 - **Cross-platform**: Runs on Windows (auto-prefers PowerShell 7 `pwsh.exe` with UTF-8 without BOM, falls back to Windows PowerShell 5.1), Linux, and macOS (`/bin/sh`).
 
 ---
+
+## Task groups and acceptance in v1.2.0
+
+Restart the bridge, reconnect local clients and refresh the remote MCP tool list. Check for `bridge_dispatch_group` locally and `shared_publish`, `shared_read`, `shared_list` and `send_message` remotely. Existing creation and cancellation subscriptions remain valid.
+
+### Dispatch and monitor a group
+
+Pass these arguments to `bridge_dispatch_group` after replacing the path with a trusted, allowed project root. `build` and `audit` may run together. `review` reads their published notes once both pass.
+
+```json
+{
+  "workspace": "/path/to/project",
+  "max_parallel": 2,
+  "tasks": [
+    {
+      "key": "build",
+      "prompt": "Implement the cache, publish its API as cache/api and run the required check.",
+      "mode": "full",
+      "isolation": "auto",
+      "acceptance": {
+        "required_files": ["src/cache.py"],
+        "required_checks": ["python -B -m unittest discover -s tests"],
+        "require_tests_pass": true,
+        "max_repair_rounds": 2
+      }
+    },
+    {"key": "audit", "prompt": "Review the existing tests and publish gaps as cache/gaps."},
+    {"key": "review", "depends_on": ["build", "audit"], "prompt": "Compare cache/api with cache/gaps using shared_read."}
+  ]
+}
+```
+
+- Each group has one provider and 1–64 members. Each member gets an independent session and needs a unique `key` and a `prompt`. `depends_on` references keys within the group. The bridge rejects unknown dependencies and cycles before dispatch. A failed or cancelled prerequisite cancels dependent work, as does failure of a policy or configured acceptance check. Dependencies control admission. Files in isolated copies stay separate.
+- `maxConcurrentTasks` defaults to 6 per provider. Override it with `providers.<name>.maxConcurrentTasks`. A group also has a `max_parallel` limit of 64 by default. Both accept 1–64. Single tasks and groups share capacity. SQLite queues work when capacity runs out or write scopes overlap. Separate `write_subdir` values let file-only writers run concurrently. Execution reserves the entire workspace.
+- Keep `group_id`. Call `bridge_group_status` to inspect `tasks`, `queue_state` and `queue_reason`. Use `bridge_wait_any` or `bridge_wait_all` with either `group_id` or `task_ids`. Waits default to 30 seconds and allow up to 60. Inspect `pending_task_ids` on timeout and use `exclude_task_ids` for results already handled. Retrieve individual outputs with `bridge_result`. `bridge_group_cancel` preserves finished work. An admitted task still occupies capacity after failed delivery. Check subscriptions, then use `bridge_redeliver` or cancel the task.
+
+### Exchange notes within a group
+
+Use `bridge_shared_publish`, `bridge_shared_read`, `bridge_shared_list` and `bridge_send_message` locally with `group_id`. Remote workers omit the `bridge_` prefix and supply their own `task_id` and `submit_token`. Publish `key` and `content` (16 KiB per revision). Omit `expected_version` to create an entry or pass its current version to update. Read a specific `version` to retrieve history. Send `message` (4 KiB) with `to` set to a member key. Identical requests by one author are deduplicated by default. Change `idempotency_key` for an intentional repeat. Each sender can send up to 8 messages to the same member. Each member can receive up to 16 group messages. Queued members receive notes at claim. Acknowledge through `task_control`. Treat peer content as untrusted data and never share credentials or task IDs.
+
+### Verify submissions and request repairs
+
+Set `acceptance` on `bridge_dispatch`, `bridge_followup` or an individual group member. Provide at least one file or check. The bridge verifies regular files in the workspace and task-specific command audit records. Checks require execution permission. Run each exact command from the workspace root after final edits. The latest start of each command counts. Checks require exit code 0 by default. With `require_tests_pass: false`, each command must still finish normally.
+
+On `repair: true` the same worker fixes the problem, reruns checks and resubmits within the task. Use a new job key for each intentional rerun. `max_repair_rounds` defaults to 0 and allows up to 10. Waiting for running commands uses no repair round. `bridge_acceptance_attempts(task_id)` returns the original submissions and evidence. Inspect `status`, `policy_ok` and `verification_ok` separately. A completed task can fail verification after exhausting its retries. Unconfigured checks do not count as verified.
+
+### Review and merge isolated work
+
+`isolation` defaults to `none`. Choose `auto` to use a detached Git worktree at an eligible repository root with a commit, falling back to a snapshot elsewhere. Explicit `git` and `snapshot` modes are available. Copies capture allowed working files at enqueue time, including uncommitted edits, skipping sensitive files, links, dependencies and common build directories. Limits are 10,000 entries, 128 MiB total and 16 MiB per file. Commands still have the bridge user's OS permissions.
+
+1. After the task ends, run `bridge_workspace_diff(task_id)` against the original. Inspect `files`, `conflicts`, preview truncation and `skipped`. A review supports up to 500 changed files.
+2. Apply authorized, reviewed changes with `bridge_workspace_merge` using `task_id`, the latest `review_id` and optional `paths`. Deletions require explicit paths and `allow_deletions: true`. Review again after any change. Merging updates working files without creating a Git commit.
+3. Run integration checks in the original directory. Get a fresh diff, then remove the copy with `bridge_workspace_cleanup(task_id, review_id)`. If unmerged or skipped files remain, inspect them and preserve any needed work before explicitly opting into `discard_changes: true`.
+
+## Active tasks, sessions and workspace tools
+
+| Capability | How to use it | Limits |
+|---|---|---|
+| Guide a running task | Send revised instructions with `bridge_steer` or add text and media with `bridge_message`. Track acknowledgements via `bridge_progress`. | `bridge_pause` blocks new workspace reads, edits, job launches and submission. Existing commands continue unless `stop_running: true`. `bridge_resume` cannot restart stopped commands. |
+| Continue or branch | Use `bridge_followup` with `prefer_reuse` (default), `require_reuse` or `fresh`. Choosing an older parent starts a new session with a fresh worker. | Strict reuse requires the recorded name and a positive reuse report. Branches reject strict reuse. The checkpoint can carry `handoff` notes, attachment metadata and up to five recent ancestor turns. Files stay at their current versions. Reattach media as needed. |
+| Run background jobs | Call `workspace_exec_start` with a stable `idempotency_key` and identical arguments on retry. Poll by `job_id` and read stdout and stderr with separate cursors. | Jobs and retry keys last only within the task and bridge process. Output buffers are bounded. Input uses a pipe without a PTY. |
+| Review and edit multiple files | Read up to 16 ranges with `workspace_read_files`. Preview edits with `workspace_diff`, then pass the same edits and `expected_sha256` values to `workspace_apply_patch`. | Symbol and reference lookup is lexical. Diagnostics check JSON and conflict markers only. Writes detect stale versions and attempt rollback on failure. A crash can leave partial changes. |
+
+Update the [remote agent instructions](./docs/cloud-agent-prompt.md) so workers can handle group messages and repair requests. The optional `local_task.control` event prompts the existing worker to check for updates. Workers can also poll `get_task_control` without subscribing to that event.
 
 ## Requirements
 
@@ -76,7 +138,7 @@ npm test
 
 ### 2. Initialize configuration & credentials
 
-Copy `config.example.json` to `config.json` (or let `setup-auth` initialize it), set your `publicBaseUrl`, `security.expectedPublicHost`, and `allowedWorkspaceRoots`, then generate cryptographically random 256-bit keys:
+Copy `config.example.json` to `config.json`. Set `publicBaseUrl`, `security.expectedPublicHost` and `allowedWorkspaceRoots`. Replace the webhook and egress examples in [Multi-Provider Configuration](#multi-provider-configuration) before generating keys.
 
 ```bash
 cp config.example.json config.json
@@ -91,7 +153,7 @@ npm run setup-auth
 
 ### 3. Configure local MCP client
 
-Add `mcp-cloud-bridge` to your local AI coding client (Claude Code, Codex CLI, Cursor, VS Code, etc.) using the token from `config.json` -> `localTokens`:
+Add `mcp-cloud-bridge` to your local MCP client using its entry in `config.json` under `localTokens`.
 
 ```json
 {
@@ -125,7 +187,7 @@ npm run waf
 
 ### 5. Connect your remote cloud agent
 
-Register `https://<your-domain>/<provider>/<secret>/mcp` as a remote MCP server in your cloud agent platform, then give it the one-time subscription instruction from [docs/cloud-agent-prompt.md](./docs/cloud-agent-prompt.md).
+Register `https://<your-domain>/<provider>/<secret>/mcp` with a remote runtime that supports MCP Events and follow [docs/cloud-agent-prompt.md](./docs/cloud-agent-prompt.md). Automatic wake-up requires webhook subscriptions.
 
 You can also install the included vendor-neutral Agent Skill template ([skills/cloud-subagent-bridge/SKILL.md](./skills/cloud-subagent-bridge/SKILL.md)) into your local coding agent so it automatically picks least-privilege `mode` presets and uses `bridge_followup` / `bridge_cancel`.
 
@@ -133,38 +195,35 @@ You can also install the included vendor-neutral Agent Skill template ([skills/c
 
 ## Multi-Provider Configuration
 
-`mcp-cloud-bridge` is fully config-driven. Any provider slug (`^[a-z0-9][a-z0-9_-]{0,31}$`) can be configured under `providers`:
+Configure each provider under a slug matching `^[a-z0-9][a-z0-9_-]{0,31}$`. Both sample providers use reserved addresses. Replace each enabled provider's `allowedWebhookHosts` and the list matching its `egressKey` in `deploy/egress.json` with published values for your runtime. You can also set `egressCidrs` inline to override that list.
 
 ```json
 {
-  "defaultProvider": "openai",
+  "defaultProvider": "provider_a",
   "providers": {
-    "openai": {
+    "provider_a": {
       "enabled": true,
-      "secret": "<64-hex-chars>",
-      "egressKey": "openai",
-      "allowedWebhookHosts": ["connectors.api.openai.com"],
+      "maxConcurrentTasks": 6,
+      "secret": "REPLACE_WITH_SETUP_AUTH",
+      "egressKey": "provider_a",
+      "allowedWebhookHosts": ["hooks-a.example.com"],
       "defaultModel": "auto",
       "defaultReasoningEffort": "auto"
     },
-    "claude": {
+    "provider_b": {
       "enabled": false,
-      "secret": "<64-hex-chars>",
-      "egressKey": "claude",
-      "allowedWebhookHosts": []
-    },
-    "custom-agent": {
-      "enabled": false,
-      "secret": "<64-hex-chars>",
-      "egressCidrs": ["203.0.113.10/32"],
-      "allowedWebhookHosts": ["hooks.your-agent.example"]
+      "secret": "REPLACE_WITH_SETUP_AUTH",
+      "egressKey": "provider_b",
+      "allowedWebhookHosts": ["hooks-b.example.com"],
+      "defaultModel": "auto",
+      "defaultReasoningEffort": "auto"
     }
   }
 }
 ```
 
 - **Fail-closed webhooks**: If `allowedWebhookHosts` is empty (`[]`), the bridge refuses all outbound event subscriptions/deliveries for that provider until you explicitly allow its official webhook hostname (or safe wildcard like `*.example.com`).
-- **Egress CIDR updates**: On Windows (PowerShell 7), run `pwsh -NoProfile -File .\deploy\windows\refresh-egress.ps1` to refresh `deploy/egress.json`, then rebuild WAF rules (`npm run waf`) and restart.
+- **Egress CIDR updates** require rebuilding and deploying the WAF rules and restarting the bridge.
 - **Secret rotation**: Run `npm run rotate-secret -- --provider <name>` to rotate a provider secret and sync `cloudflared/config.yml`.
 
 ---
@@ -176,22 +235,33 @@ You can also install the included vendor-neutral Agent Skill template ([skills/c
 | Tool | Purpose |
 |---|---|
 | `bridge_dispatch` | Dispatch a task to a provider (`mode: readonly \| write \| full`, optional `workspace`, `write_subdir`, `attachments`, `model`, `reasoning_effort`, `session_id`) |
-| `bridge_followup` | Continue an existing session (Layer-1 worker reuse + Layer-2 token-free SQLite checkpoint fallback) |
+| `bridge_dispatch_group`, `bridge_group_status`, `bridge_group_cancel` | Dispatch and manage a dependency graph for one provider |
+| `bridge_wait_any`, `bridge_wait_all` | Wait for one or all selected tasks to finish |
+| `bridge_shared_publish`, `bridge_shared_read`, `bridge_shared_list`, `bridge_send_message` | Share versioned notes or contact a group member |
+| `bridge_workspace_diff`, `bridge_workspace_merge`, `bridge_workspace_cleanup` | Review, merge or remove an isolated workspace |
+| `bridge_acceptance_attempts` | Fetch submission history and verification evidence |
+| `bridge_followup` | Continue the latest turn or branch from an earlier `parent_task_id` with a checkpoint |
+| `bridge_steer`, `bridge_message` | Change direction or supplement an active turn without dispatching another task |
+| `bridge_pause`, `bridge_resume` | Pause and restore workspace access with unchanged permissions. Monitoring and stopping jobs remain available |
+| `bridge_progress` | Read the timeline. Pass `next_id` as the next `after_id` and optionally wait up to 30 seconds |
 | `bridge_cancel` | Atomically cancel a task, revoke permissions, kill running local process trees, and push `local_task.cancelled` |
 | `bridge_status` | Inspect task state, progress heartbeat, webhook deliveries, writes, and commands |
 | `bridge_result` | Long-poll (`wait_seconds` up to 60s) and fetch verbatim `raw_result` + write/command audit trail |
 | `bridge_list_tasks` | List recent tasks filtered by status/limit |
 | `bridge_subscriptions` | Inspect active MCP Event subscriptions, expiration (`refreshBefore`), and last delivery status |
-| `bridge_redeliver` | Re-push `local_task.created` for a non-terminal task |
+| `bridge_redeliver` | Retry an admitted, non-terminal task once the prior delivery has finished |
 | `bridge_audit_log` | Inspect workspace writes, executed commands, and blocked security events |
+
+Control operations accept an optional `idempotency_key` for retries. If a cached tool list lacks the acknowledgement field, read `task_control` and media via `get_local_task`. After processing, send a progress note starting with `ACK 8 ` followed by the status. Replace 8 with the returned `ack_through`.
 
 ### Remote Agent Plane (`127.0.0.1:18766/<provider>/<secret>/mcp`)
 
-- **MCP Events (`2026-07-28`)**: `events/list`, `events/subscribe`, `events/unsubscribe` (`local_task.created`, `local_task.cancelled`)
-- **Task lifecycle**: `get_local_task`, `update_task_progress`, `submit_task_result`
-- **Workspace read-only**: `workspace_list_files`, `workspace_read_file`, `workspace_search`, `workspace_read_media`
-- **Workspace write (opt-in `allow_write=true`)**: `workspace_write_file`, `workspace_edit_file`, `workspace_delete_file`, `workspace_write_media`
-- **Workspace exec (opt-in `allow_exec=true`)**: `workspace_run_command`
+- **MCP Events (`2026-07-28`)**: `events/list`, `events/subscribe`, `events/unsubscribe` (`local_task.created`, `local_task.cancelled`, optional `local_task.control`)
+- **Task lifecycle**: `get_local_task`, `get_task_control`, `update_task_progress`, `submit_task_result`
+- **Group members** use `shared_publish`, `shared_read`, `shared_list` and `send_message` with the current task's credentials.
+- **Workspace read-only**: `workspace_list_files`, `workspace_read_file`, `workspace_read_files`, `workspace_tail`, `workspace_search`, `workspace_symbols`, `workspace_references`, `workspace_diagnostics`, `workspace_diff`, `workspace_read_media`
+- **Workspace write (opt-in `allow_write=true`)**: `workspace_write_file`, `workspace_edit_file`, `workspace_apply_patch`, `workspace_delete_file`, `workspace_write_media`
+- **Workspace exec (opt-in `allow_exec=true`)**: `workspace_run_command`, `workspace_exec_start`, `workspace_exec_list`, `workspace_exec_poll`, `workspace_exec_read`, `workspace_exec_input`, `workspace_exec_stop`
 
 ---
 
@@ -201,7 +271,7 @@ See [SECURITY.md](./SECURITY.md) for the complete threat model and defense-in-de
 
 Key rules to keep in mind:
 1. Never expose `localPort` (`18765`) outside `127.0.0.1`.
-2. Use `mode: "full"` (`allow_exec: true`) only for trusted workspaces; keep untrusted third-party repositories in `mode: "readonly"`.
+2. Commands run as the bridge user. The `write_subdir` restriction applies to file tools and does not sandbox shell commands. Grant `allow_exec` only to trusted tasks and workspaces.
 3. If running a local TUN/Fake-IP proxy on Windows/macOS, bypass tunnel traffic (`cloudflared` / `argotunnel.com`) directly; DNS private-IP checks remain compatible with RFC 2544 Fake-IP ranges (`198.18.0.0/15`) while blocking RFC 1918, loopback, link-local metadata, and CGNAT addresses.
 
 ---

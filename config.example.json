@@ -1,33 +1,28 @@
 {
   "host": "127.0.0.1",
   "localPort": 18765,
+  "maxConcurrentTasks": 6,
   "remotePort": 18766,
-  "defaultProvider": "openai",
+  "defaultProvider": "provider_a",
   "localTokens": {},
   "providers": {
-    "openai": {
+    "provider_a": {
       "enabled": true,
       "secret": "REPLACE_WITH_SETUP_AUTH",
-      "egressKey": "openai",
+      "egressKey": "provider_a",
       "allowedWebhookHosts": [
-        "connectors.api.openai.com"
+        "hooks-a.example.com"
       ],
       "defaultModel": "auto",
       "defaultReasoningEffort": "auto"
     },
-    "claude": {
+    "provider_b": {
       "enabled": false,
       "secret": "REPLACE_WITH_SETUP_AUTH",
-      "egressKey": "claude",
-      "allowedWebhookHosts": [],
-      "defaultModel": "auto",
-      "defaultReasoningEffort": "auto"
-    },
-    "grok": {
-      "enabled": false,
-      "secret": "REPLACE_WITH_SETUP_AUTH",
-      "egressKey": "grok",
-      "allowedWebhookHosts": [],
+      "egressKey": "provider_b",
+      "allowedWebhookHosts": [
+        "hooks-b.example.com"
+      ],
       "defaultModel": "auto",
       "defaultReasoningEffort": "auto"
     }
@@ -81,6 +76,7 @@
     "maxCommandsPerTask": 100,
     "defaultTimeoutSeconds": 120,
     "maxTimeoutSeconds": 900,
+    "maxJobTimeoutSeconds": 3600,
     "maxOutputBytes": 131072
   }
 }

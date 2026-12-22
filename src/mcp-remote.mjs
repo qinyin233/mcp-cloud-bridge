@@ -1,6 +1,14 @@
+import { remoteSharingTools, runSharingTool, sharingSummary } from './sharing.mjs';
+import { acceptanceVersion, acceptanceInfo } from './acceptance.mjs';
+import { dependencies } from './scheduler.mjs';
+import { submit } from './submission.mjs';
+import { continuationPlan, HANDOFF_SCHEMA } from './continuation.mjs';
+import { controlEvent, controlTool, includeControls, controlGate, recordProgress, appendEvent, pollControl, controlInstruction } from './control.mjs';
+import { jobTools, runJobTool } from './jobs.mjs';
+import { explorationTools, explorationAccess, runExploration } from './exploration.mjs';
 import { timingSafeEqualStr } from './db.mjs';
 import { principalFor } from './identity.mjs';
-import { detectCommandShell, runWorkspaceCommand, cancelTaskCommands } from './exec.mjs';
+import { detectCommandShell, runWorkspaceCommand } from './exec.mjs';
 import {
   deriveSubscriptionId,
   getAllowedWebhookHosts,
@@ -21,6 +29,7 @@ import {
 const SUPPORTED_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'];
 
 const EVENT_DEFINITIONS = [
+  controlEvent,
   {
     name: 'local_task.created',
     description:
@@ -94,18 +103,11 @@ const EVENT_DEFINITIONS = [
 
 const SUPPORTED_EVENT_NAMES = new Set(EVENT_DEFINITIONS.map((e) => e.name));
 
-export function deriveSuggestedTaskName(sessionId, fallbackTaskId = '') {
-  const raw = String(sessionId || fallbackTaskId || 'task')
-    .toLowerCase()
-    .replace(/[^a-z0-9_]+/g, '_')
-    .replace(/_+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  const base = raw || 'task';
-  const prefixed = base.startsWith('bridge_') ? base : `bridge_${base}`;
-  return prefixed.slice(0, 48);
-}
+export { deriveSuggestedTaskName } from './continuation.mjs';
+const jobNames = new Set(jobTools.map(t => t.name));
 
 const REMOTE_TOOLS = [
+  controlTool, ...jobTools, ...explorationTools, ...remoteSharingTools,
   {
     name: 'get_local_task',
     description:
@@ -141,6 +143,8 @@ const REMOTE_TOOLS = [
         task_id: { type: 'string' },
         submit_token: { type: 'string', description: 'submit_token returned by get_local_task.' },
         note: { type: 'string', description: 'Short status update (e.g., "Worker started; running tests").' },
+        handoff: HANDOFF_SCHEMA,
+        ack_control_id: { type:'integer', minimum:1 },
         actual_model: { type: 'string' },
         actual_effort: { type: 'string' },
         subagent_name: {
@@ -165,6 +169,7 @@ const REMOTE_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        handoff: HANDOFF_SCHEMA,
         task_id: { type: 'string' },
         submit_token: { type: 'string', description: 'submit_token returned by get_local_task.' },
         status: {
@@ -269,6 +274,7 @@ const REMOTE_TOOLS = [
         glob: { type: 'string', description: 'Optional glob filter (e.g., "*.ts", "src/**/*.py").' },
         case_sensitive: { type: 'boolean', description: 'Default false.' },
         regex: { type: 'boolean', description: 'Treat query as RegExp (default false).' },
+        cursor: { type: 'string', description: 'Pass nextCursor from an incomplete search.' },
         max_matches: { type: 'integer', minimum: 1, maximum: 500, description: 'Max matching lines returned (default 500).' },
       },
       required: ['task_id', 'query'],
@@ -544,7 +550,7 @@ function getExecutableTask(store, config, taskId, submitToken, clientIp) {
 }
 
 export function createRemoteMcpHandler({ store, config, log }) {
-  return async function handleRemoteRpc(message, { provider, clientIp = null } = {}) {
+  return includeControls(store, async function handleRemoteRpc(message, { provider, clientIp = null } = {}) {
     if (!config.enabledProviders.has(provider)) return jsonRpcError(message?.id, -32600, 'Unknown provider.');
     const principal = principalFor(provider);
     if (!message || typeof message !== 'object' || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
@@ -576,7 +582,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
             },
             serverInfo: {
               name: 'mcp-cloud-bridge-remote',
-              version: '1.0.0',
+              version: '1.2.0',
             },
           },
         };
@@ -598,7 +604,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
             },
             serverInfo: {
               name: 'mcp-cloud-bridge-remote',
-              version: '1.0.0',
+              version: '1.2.0',
             },
             instructions:
               'When woken by local_task.created, call get_local_task(task_id), execute the task (or delegate to a native subagent matching execution_contract), use scoped workspace tools when allowed, and submit the verbatim result via submit_task_result. When multiple local_task.created events arrive concurrently for different sessions, execute or spawn independent workers in parallel without serializing them and never mix task_id or submit_token across tasks.',
@@ -758,27 +764,70 @@ export function createRemoteMcpHandler({ store, config, log }) {
         if (owner !== provider) {
           return { jsonrpc: '2.0', id, result: toolErr('Task unavailable.') };
         }
+        const blocked = controlGate(store,args.task_id,toolName);
+        if (blocked) return { jsonrpc:'2.0', id, result:toolErr(blocked) };
+        if (remoteSharingTools.some(t => t.name === toolName)) {
+          try {
+            const task = store.getTask(args.task_id);
+            if (!task) throw Error('Task unavailable.');
+            const data = await runSharingTool(toolName,args,{store,config,task});
+            return { jsonrpc:'2.0', id, result:toolOk(data) };
+          } catch (err) {
+            return { jsonrpc:'2.0', id, result:toolErr(err.message) };
+          }
+        }
+        if (toolName === 'get_task_control') {
+          try {
+            const {data,blocks} = await pollControl(store,args);
+            const result = toolOk(data);
+            result.content.push(...blocks);
+            return { jsonrpc:'2.0',id,result };
+          } catch (err) {
+            return { jsonrpc:'2.0',id,result:toolErr(err.message) };
+          }
+        }
+        if (jobNames.has(toolName) || Object.hasOwn(explorationAccess, toolName)) {
+          const job = jobNames.has(toolName);
+          try {
+            const task = job
+              ? getExecutableTask(store,config,args.task_id,args.submit_token,clientIp)
+              : explorationAccess[toolName] === 'write'
+                ? getWritableTask(store,config,args.task_id,args.submit_token,clientIp)
+                : getActiveWorkspaceForTask(store,args.task_id);
+            const run = job ? runJobTool : runExploration;
+            const data = await run(toolName,args,{task,store,config,clientIp});
+            return { jsonrpc:'2.0',id,result:toolOk(data) };
+          } catch (err) {
+            if (!err.auditRecorded) store.recordSecurityEvent({
+              eventType:job?'exec_denied':(explorationAccess[toolName]==='write'?'write_denied':'read_denied'),
+              clientIp,taskId:args.task_id,detail:toolName+' rejected',
+            });
+            return { jsonrpc:'2.0',id,result:toolErr(err.message) };
+          }
+        }
         if (toolName === 'get_local_task') {
+          const firstClaim = ['queued','dispatched'].includes(store.getTask(args.task_id)?.status);
           const task = store.claimTask(args.task_id, provider);
+          if (task && firstClaim) appendEvent(store,task.taskId,'claimed');
           if (!task) return { jsonrpc: '2.0', id, result: toolErr('Task is closed.') };
           const hasWorkspace = Boolean(task.workspace);
           const writeEnabled = hasWorkspace && task.allowWrite && config.allowWorkspaceWrite !== false;
           const execEnabled = hasWorkspace && task.allowExec && config.allowCommandExec !== false;
           const workspaceTools = [];
           if (hasWorkspace) {
+            for (const [name,access] of Object.entries(explorationAccess)) {
+              if (access==='read' || writeEnabled) workspaceTools.push(name);
+            }
             workspaceTools.push('workspace_list_files', 'workspace_read_file', 'workspace_read_media', 'workspace_search');
             if (writeEnabled) {
               workspaceTools.push('workspace_write_file', 'workspace_write_media', 'workspace_edit_file', 'workspace_delete_file');
             }
             if (execEnabled) {
-              workspaceTools.push('workspace_run_command');
+              workspaceTools.push('workspace_run_command', ...jobNames);
             }
           }
 
-          const isFollowup = Boolean(task.parentTaskId || (task.checkpoint && task.checkpoint.turn_count > 0));
-          const suggestedTaskName = deriveSuggestedTaskName(task.sessionId, task.taskId);
-          const targetSubagentName = task.checkpoint?.target_subagent_name || null;
-          const continuationMode = task.continuationMode || (isFollowup ? 'prefer_reuse' : 'fresh');
+          const { isFollowup, suggestedTaskName, targetSubagentName, continuationMode, instruction } = continuationPlan(task);
 
           const attachmentBlocks = [];
           const attachmentMeta = [];
@@ -834,35 +883,29 @@ export function createRemoteMcpHandler({ store, config, log }) {
             prompt: task.prompt,
             context: task.context,
             metadata: task.metadata,
+            group: sharingSummary(store,task.taskId),
+            depends_on: dependencies(store,task.taskId).map(d=>d.member_key),
+            ...acceptanceInfo(store,task.taskId),
             has_workspace: hasWorkspace,
             allow_write: writeEnabled,
             allow_exec: execEnabled,
             write_subdir: writeEnabled ? task.writeSubdir : null,
             submit_token: task.submitToken,
             attachments: attachmentMeta,
-            continuation: isFollowup
-              ? {
-                  is_followup: true,
-                  session_id: task.sessionId,
-                  parent_task_id: task.parentTaskId,
-                  continuation_mode: continuationMode,
-                  suggested_task_name: suggestedTaskName,
-                  target_subagent_name: targetSubagentName,
-                  checkpoint: task.checkpoint,
-                  instruction:
-                    continuationMode === 'require_reuse'
-                      ? `STRICT REUSE: Look up existing remote worker/subagent "${targetSubagentName || suggestedTaskName}". If reachable, send this follow-up prompt together with the NEW task_id, NEW submit_token, and current permissions (never reuse old tokens), verify bridge MCP tools remain accessible (fallback to parent_verbatim only if the worker cannot call MCP), and report reused_subagent=true and the full subagent_name. If unavailable, DO NOT spawn a replacement—call submit_task_result(status="failed", error="Original remote worker unavailable"). Never overwrite prior task results.`
-                      : `TWO-LAYER CONTINUATION: Layer 1 — first look up existing remote worker/subagent "${targetSubagentName || suggestedTaskName}"; if reachable, send this follow-up prompt together with the NEW task_id, NEW submit_token, and current permissions (never reuse old tokens), verify bridge MCP tools remain accessible, and report reused_subagent=true and the full subagent_name. Layer 2 fallback — if unavailable, start a fresh worker named "${suggestedTaskName}" (lowercase alphanumeric/underscore only) using the checkpoint context, explicitly noting in the result that it resumed from checkpoint (not original session), and report reused_subagent=false with the new subagent_name. Never overwrite prior task results.`,
-                }
-              : {
-                  is_followup: false,
-                  session_id: task.sessionId,
-                  continuation_mode: 'fresh',
-                  suggested_task_name: suggestedTaskName,
-                  instruction:
-                    `If spawning a named remote subagent/worker, set its name to "${suggestedTaskName}" (valid [a-z0-9_]+ format, no hyphens) and record its full returned handle in subagent_name when calling update_task_progress and submit_task_result so future bridge_followup or local_task.cancelled events can target it deterministically.`,
-                },
+            continuation: {
+              is_followup: isFollowup,
+              session_id: task.sessionId,
+              parent_task_id: task.parentTaskId,
+              continuation_mode: continuationMode,
+              suggested_task_name: suggestedTaskName,
+              target_subagent_name: targetSubagentName,
+              checkpoint: task.checkpoint,
+              instruction,
+            },
             execution_contract: {
+              control: controlInstruction,
+              dependencies: 'depends_on controls execution order. Private copies are taken at dispatch. Do not assume that upstream edits have been merged. Read shared entries for peer findings.',
+              verification: 'For acceptance, verify required_files and run required_checks exactly from the workspace root after final edits. If submit_task_result returns repair=true, follow its instruction and resubmit on this task. Report a failure if blocked. Do not end before accepted=true.',
               required_model: task.requiredModel,
               required_reasoning_effort: task.requiredEffort,
               forbid_silent_downgrade: task.requiredModel !== 'auto' || task.requiredEffort !== 'auto',
@@ -899,69 +942,22 @@ export function createRemoteMcpHandler({ store, config, log }) {
         }
 
         if (toolName === 'update_task_progress') {
-          const res = store.updateTaskProgress({
-            taskId: args.task_id,
-            submitToken: args.submit_token,
-            note: args.note,
-            actualModel: args.actual_model ?? null,
-            actualEffort: args.actual_effort ?? null,
-            subagentName: args.subagent_name ?? null,
-          });
-          if (!res.ok) {
-            return { jsonrpc: '2.0', id, result: toolErr(res.error) };
-          }
+          let res;
+          try { res = recordProgress(store,args); }
+          catch(err) { return {jsonrpc:'2.0',id,result:toolErr(err.message)}; }
           return {
             jsonrpc: '2.0',
             id,
-            result: toolOk({ ok: true, task_id: args.task_id, status: res.task.status, subagent_name: res.task.subagentName }),
+            result: toolOk({ ok: true, task_id: args.task_id, status: res.task.status, subagent_name: res.task.subagentName, handoff: res.task.handoff }),
           };
         }
 
         if (toolName === 'submit_task_result') {
-          if (args.status === 'completed' && (typeof args.raw_result !== 'string' || args.raw_result.length === 0)) {
-            return {
-              jsonrpc: '2.0',
-              id,
-              result: toolErr('raw_result must be a non-empty string when status="completed".'),
-            };
+          try {
+            return { jsonrpc:'2.0', id, result:toolOk(await submit({store,config,args})) };
+          } catch (err) {
+            return { jsonrpc:'2.0', id, result:toolErr(err.message,err.details) };
           }
-          const res = store.submitTaskResult({
-            taskId: args.task_id,
-            submitToken: args.submit_token,
-            status: args.status,
-            rawResult: args.raw_result ?? null,
-            actualModel: args.actual_model ?? null,
-            actualEffort: args.actual_effort ?? null,
-            submittedBy: args.submitted_by ?? null,
-            subagentName: args.subagent_name ?? null,
-            reusedSubagent: typeof args.reused_subagent === 'boolean' ? args.reused_subagent : null,
-            error: args.error ?? null,
-          });
-          if (!res.accepted) {
-            return {
-              jsonrpc: '2.0',
-              id,
-              result: toolErr(res.error, {
-                already_completed: Boolean(res.alreadyCompleted),
-                already_cancelled: Boolean(res.alreadyCancelled),
-              }),
-            };
-          }
-          await cancelTaskCommands(args.task_id);
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toolOk({
-              accepted: true,
-              task_id: args.task_id,
-              session_id: res.task.sessionId,
-              status: res.task.status,
-              subagent_name: res.task.subagentName,
-              reused_subagent: res.task.reusedSubagent,
-              policy_ok: res.policyOk,
-              policy_warning: res.policyWarning,
-            }),
-          };
         }
 
         if (toolName === 'workspace_list_files') {
@@ -1028,6 +1024,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
                 caseSensitive: Boolean(args.case_sensitive),
                 regex: Boolean(args.regex),
                 maxMatches: args.max_matches ?? null,
+                cursor: args.cursor,
               },
               config
             );
@@ -1161,6 +1158,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
           try {
             const task = getExecutableTask(store, config, args.task_id, args.submit_token, clientIp);
             const currentCount = store.getWorkspaceCommandCount(task.taskId);
+            const writeVersion = acceptanceVersion(store,task,config);
             const res = await runWorkspaceCommand(
               task.workspace,
               {
@@ -1180,6 +1178,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
               res.cancelled = true;
             }
             store.recordWorkspaceCommand({
+              writeVersion,
               taskId: task.taskId,
               relCwd: res.cwd,
               command: res.command,
@@ -1292,5 +1291,5 @@ export function createRemoteMcpHandler({ store, config, log }) {
       log?.(`Remote RPC error (${method}): ${err.message}`);
       return jsonRpcError(id, -32000, err.message || 'Internal error');
     }
-  };
+  });
 }

@@ -10,6 +10,7 @@ export const PROJECT_ROOT = path.resolve(__dirname, '..');
 const DEFAULT_CONFIG = {
   host: '127.0.0.1',
   localPort: 18765,
+  maxConcurrentTasks: 6,
   remotePort: 18766,
   defaultProvider: '',
   localTokens: {},
@@ -63,6 +64,7 @@ const DEFAULT_CONFIG = {
     maxCommandsPerTask: 100,
     defaultTimeoutSeconds: 120,
     maxTimeoutSeconds: 900,
+    maxJobTimeoutSeconds: 3600,
     maxOutputBytes: 131072,
   },
 };
@@ -84,37 +86,14 @@ export function loadConfig(overrides = {}) {
     const raw = fs.readFileSync(configPath, 'utf8');
     fileConfig = JSON.parse(raw);
   } else if (!overrides.skipPersistConfig) {
-    const generated = {
-      ...DEFAULT_CONFIG,
-      defaultProvider: 'openai',
-      localTokens: { default: crypto.randomBytes(32).toString('hex') },
-      providers: {
-        openai: {
-          enabled: true,
-          secret: crypto.randomBytes(32).toString('hex'),
-          egressKey: 'openai',
-          allowedWebhookHosts: ['connectors.api.openai.com'],
-          defaultModel: 'auto',
-          defaultReasoningEffort: 'auto',
-        },
-        claude: {
-          enabled: false,
-          secret: crypto.randomBytes(32).toString('hex'),
-          egressKey: 'claude',
-          allowedWebhookHosts: [],
-          defaultModel: 'auto',
-          defaultReasoningEffort: 'auto',
-        },
-        grok: {
-          enabled: false,
-          secret: crypto.randomBytes(32).toString('hex'),
-          egressKey: 'grok',
-          allowedWebhookHosts: [],
-          defaultModel: 'auto',
-          defaultReasoningEffort: 'auto',
-        },
-      },
-    };
+    // Both first-start and setup-auth use the same reserved example routes.
+    // Generate independent credentials even if someone customized the template.
+    const template = fs.readFileSync(path.join(PROJECT_ROOT, 'config.example.json'), 'utf8');
+    const generated = JSON.parse(template);
+    generated.localTokens = { default: crypto.randomBytes(32).toString('hex') };
+    for (const settings of Object.values(generated.providers)) {
+      settings.secret = crypto.randomBytes(32).toString('hex');
+    }
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     fs.writeFileSync(configPath, JSON.stringify(generated, null, 2) + '\n', {
       encoding: 'utf8',

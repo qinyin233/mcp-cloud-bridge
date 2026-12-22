@@ -7,7 +7,7 @@
 [![Dependencies](https://img.shields.io/badge/dependencies-0-blue)](#核心特性)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)
 
-一个**零第三方依赖的双端口本地 MCP 桥接服务**，通过 **MCP Events（`2026-07-28`）** 将本地 AI 编程智能体（Claude Code、Codex CLI、Cursor、VS Code、Windsurf、Cline 等）连接到**云端 AI 智能体**——让云端智能体成为安全可控、事件驱动的本地子代理，支持受控工作区读写与命令执行、两层会话续接和双向多模态传输。
+一个**零第三方依赖的双端口本地 MCP 桥接服务**，通过 **MCP Events（`2026-07-28`）** 将本地编程智能体连接到云端智能体。本地客户端可以派发任务、随时补充要求、检查改动并获取原样回传的结果。
 
 ---
 
@@ -17,15 +17,15 @@
 
 ```mermaid
 flowchart LR
-    Local["本地 AI 智能体\n(Claude Code / Codex / Cursor / VS Code 等)"]
+    Local["本地 MCP 客户端"]
     subgraph LocalHost["本机回环边界 (仅绑定 127.0.0.1)"]
         P1["端口 18765 (/local/mcp)\n按客户端独立 Bearer 鉴权\n严禁暴露或穿透"]
-        Core["mcp-cloud-bridge\nSQLite 状态 · 工作区沙箱 · 审计"]
+        Core["mcp-cloud-bridge\nSQLite 状态 · 工作区工具 · 审计"]
         P2["端口 18766 (/<provider>/<secret>/mcp)\n出口 IP 白名单 + 厂商独立密钥"]
         CF["cloudflared / 反向代理"]
     end
     WAF["Cloudflare WAF\n按厂商出口 CIDR 边缘拦截"]
-    Cloud["云端 AI 智能体\n(OpenAI / Claude / Grok / 自定义 MCP)"]
+    Cloud["支持 MCP Events 的云端智能体"]
 
     Local <-->|"本机回环 HTTP + Bearer"| P1
     P1 <--> Core
@@ -40,11 +40,9 @@ flowchart LR
 ## 核心特性
 
 - **零第三方依赖**：纯 Node.js（`>= 22.5.0`，内置 `node:sqlite`、原生 `fetch`、`node:crypto`）。
-- **厂商中立、多提供方隔离**：通过 `providers.<name>` 自由配置任意云端提供方（`openai`、`claude`、`grok` 或自定义名称），每家拥有独立路由、独立 256 位密钥、独立出口 IP 段、独立 Webhook 白名单与独立 SQLite 任务/订阅归属。
+- **多提供方隔离**。通过 `providers.<name>` 分别配置路由、密钥、出口 IP 段与 Webhook 白名单，任务和订阅按提供方隔离。
 - **最小权限分级预设**：每次派发由本地主模型按任务意图选择 `mode: "readonly"`（默认只读）、`"write"`（受控读写，可用 `write_subdir` 隔离目录）或 `"full"`（读写 + 本机命令执行）。
-- **两层会话续接（`bridge_followup`）**：
-  - **第一层**：按记录的云端工作句柄（`subagent_name`）优先续用原会话，并下发全新的 `task_id` 与 `submit_token`（永不覆盖历史结果）；
-  - **第二层**：原会话过期时自动回退至无旧令牌的 SQLite 检查点接手。
+- **两层会话续接**。默认先按已记录的 `subagent_name` 尝试复用原代理。原代理不可用时，新代理可以根据 SQLite 检查点接手。
 - **软熔断与双端取消（`bridge_cancel`）**：原子标记取消、立即断权、强杀本机运行中的子进程树，并推送签名 `local_task.cancelled` 事件通知云端中断。
 - **双向多模态传输**：派发/续接支持 `attachments` 直传图片、PDF、音频；云端也可按需调用 `workspace_read_media` / `workspace_write_media`（单媒体上限 10 MiB，HTTP 请求体上限 24 MiB）。
 - **纵深安全防护**：
@@ -56,6 +54,74 @@ flowchart LR
 - **跨平台**：支持 Windows（自动优先 PowerShell 7 `pwsh.exe`，无 BOM UTF-8，回退 PowerShell 5.1）、Linux 与 macOS（`/bin/sh`）。
 
 ---
+
+## v1.2.0 任务组与自动验收
+
+更新服务后，重新连接本地客户端并刷新云端 MCP 工具列表。确认本地有 `bridge_dispatch_group`，云端有 `shared_publish`、`shared_read`、`shared_list` 和 `send_message`。已有创建和取消订阅可以继续使用。
+
+### 派发并跟踪任务组
+
+下面是 `bridge_dispatch_group` 的参数示例。将路径换成允许访问的可信项目根目录。`build` 与 `audit` 可以并行，`review` 等两者都通过后读取共享记录。
+
+```json
+{
+  "workspace": "/path/to/project",
+  "max_parallel": 2,
+  "tasks": [
+    {
+      "key": "build",
+      "prompt": "实现缓存，调用 shared_publish 将接口约定发布到 cache/api，并运行指定检查。",
+      "mode": "full",
+      "isolation": "auto",
+      "acceptance": {
+        "required_files": ["src/cache.py"],
+        "required_checks": ["python -B -m unittest discover -s tests"],
+        "require_tests_pass": true,
+        "max_repair_rounds": 2
+      }
+    },
+    {"key": "audit", "prompt": "审查现有测试，用 shared_publish 把覆盖缺口发布到 cache/gaps。"},
+    {"key": "review", "depends_on": ["build", "audit"], "prompt": "用 shared_read 读取 cache/api 和 cache/gaps，审查接口的边界情况。"}
+  ]
+}
+```
+
+- 每组 1–64 个成员，共用一个提供方，各有独立会话。每个成员都需要 `prompt` 和组内唯一的 `key`。`depends_on` 引用同组成员的键，未知键或循环依赖会拒绝整组。前置任务失败、取消、策略检查未通过或配置的验收未通过时，后续依赖任务会被取消。依赖只控制启动顺序，隔离副本之间不会自动同步文件。
+- `maxConcurrentTasks` 默认每个提供方 6 个名额，`providers.<name>.maxConcurrentTasks` 可单独覆盖。组内 `max_parallel` 默认 64，两项范围均为 1–64。单任务与任务组共用名额。超出并发上限或写入范围重叠时，任务在 SQLite 排队。文件工具可用互不重叠的 `write_subdir`，允许执行命令的任务按整个工作区计算写入范围。
+- 保存 `group_id`，用 `bridge_group_status` 查看 `tasks`、`queue_state` 和 `queue_reason`。`bridge_wait_any` / `bridge_wait_all` 接受 `group_id` 或 `task_ids`，默认等待 30 秒，最长 60 秒。下一轮可用 `exclude_task_ids` 排除已处理的任务。超时后检查 `pending_task_ids`。用 `bridge_result` 取单个成员原文，`bridge_group_cancel` 只取消未结束的成员。若已获名额但通知失败，该任务仍占用名额，检查订阅后用 `bridge_redeliver` 重投或取消任务。
+
+### 组内共享
+
+本地工具 `bridge_shared_publish`、`bridge_shared_read`、`bridge_shared_list` 和 `bridge_send_message` 都需要 `group_id`。云端工具去掉 `bridge_` 前缀，传本任务的 `task_id` 和 `submit_token`。发布时用 `key`、`content`，新建时省略 `expected_version`，更新时传当前版本。单版上限 16 KiB，可按 `version` 回读。消息传 `to`（同组成员键）和 `message`（最多 4 KiB）。相同作者的相同请求默认去重，更换 `idempotency_key` 可有意重发。同一发件人对同一成员最多发送 8 条，每名成员最多接收 16 条组内消息。排队成员领取任务时能读到消息。接收方按 `task_control` 确认，成员发来的文字仅作参考。禁止共享令牌、任务 ID 和凭据。
+
+### 验收与返工
+
+`bridge_dispatch`、`bridge_followup` 或组内成员可设置 `acceptance`。至少提供一项文件或命令。桥接检查工作区内的普通文件及本任务的命令审计。必跑命令需要执行权限，最后一次编辑后在工作区根目录逐条原样执行，按最近启动的同名命令判定。有命令时默认要求退出码为 0。显式设 `require_tests_pass: false` 仍需正常执行完毕。
+
+收到 `repair: true` 时，原代理在同一任务中修复、重跑检查并再次提交。主动重跑后台检查时更换作业幂等键。`max_repair_rounds` 默认 0，最多 10。等待运行中的命令结束不消耗返工次数。`bridge_acceptance_attempts(task_id)` 可查看各次提交原文和证据。分别检查 `status`、`policy_ok` 与 `verification_ok`。返工耗尽后可能已交卷但验收失败。未指定验收条件时不报告通过。
+
+### 审查并合并副本
+
+`isolation` 默认 `none`。`auto` 在有提交且可用的 Git 根目录创建独立工作树，其他情况使用文件快照，也可指定 `git` 或 `snapshot`。副本在派发入队时创建，包含允许复制的未提交改动，跳过敏感文件、链接、依赖及常见构建目录。每份最多扫描 10,000 个条目，合计 128 MiB，单文件 16 MiB。副本无法限制本机命令的系统权限。
+
+1. 任务结束后用 `bridge_workspace_diff(task_id)` 对照原目录，检查 `files`、`conflicts`、截断提示及 `skipped`。一次最多审阅 500 个变更文件。
+2. 只合并已授权且审阅过的改动。调用 `bridge_workspace_merge`，传 `task_id`、最新 `review_id` 及可选的 `paths`。删除原文件必须明确列出路径并设置 `allow_deletions: true`。版本变化后重新审阅。合并只更新原目录，不创建 Git 提交。
+3. 在原目录运行集成测试，再取最新差异，用 `bridge_workspace_cleanup(task_id, review_id)` 清理副本。尚有未合并或跳过的文件时，先核查和保留所需内容，确定可以丢弃才设 `discard_changes: true`。
+
+## 运行中指导、续接与工作区工具
+
+| 能力 | 用法 | 限制 |
+|---|---|---|
+| 运行中调整任务 | 用 `bridge_steer` 修正方向，`bridge_message` 补充文字或媒体，`bridge_progress` 查看进度及确认记录。 | `bridge_pause` 暂停新的工作区操作和交卷。已启动的命令默认继续执行，设 `stop_running: true` 才会停止。`bridge_resume` 不会重启已停止的命令。 |
+| 续接与分支 | `bridge_followup` 可选优先复用 `prefer_reuse`（默认）、强制复用 `require_reuse` 或新建代理 `fresh`。指定较早的父任务会创建独立会话和新代理。 | 强制复用要求代理上报原名并确认已复用。分支不支持强制复用。分支保留当前文件版本。检查点可携带 `handoff` 交接记录和父任务链最近五轮，媒体只保留元数据，必要时重新附加。 |
+| 后台命令 | 用 `workspace_exec_start` 启动作业，重试时沿用相同参数和 `idempotency_key`。按 `job_id` 查询状态，分别读取标准输出和标准错误。 | 作业和重试记录仅在本次任务及当前桥接进程中有效。日志缓冲区有容量上限，标准输入使用管道，不支持交互式终端。 |
+| 多文件审阅与编辑 | `workspace_read_files` 一次可读最多 16 段。用 `workspace_diff` 预览，再给 `workspace_apply_patch` 传入相同改动和每个文件的 `expected_sha256`。 | 符号及引用按文本匹配。诊断仅检查 JSON 语法和合并冲突标记。补丁会校验版本，写入失败时尝试回滚，进程崩溃时可能只写入部分文件。 |
+
+更新[云端代理指令](./docs/cloud-agent-prompt.md)，让代理处理组内消息和返工要求。可选的 `local_task.control` 事件会提醒现有代理读取新指令。未订阅该事件时，代理仍可轮询 `get_task_control`。
+
+控制操作可传 `idempotency_key` 对重试去重。旧工具列表缺少回执字段时，用 `get_local_task` 检查 `task_control` 和附件，处理完后发送进度消息。将 `note` 写成 `ACK 8 已理解`，其中 8 替换为本轮已处理的 `ack_through`。
+
+查询进度时，把 `bridge_progress` 返回的 `next_id` 作为下次的 `after_id`，单次最长等待 30 秒。工作区暂停期间仍可查看和停止后台作业。
 
 ## 运行要求
 
@@ -76,9 +142,11 @@ npm test
 
 ### 2. 初始化配置与随机凭据
 
+示例中的 `provider_a` 和 `provider_b` 仅用于演示。请替换 `allowedWebhookHosts` 与 `deploy/egress.json` 中对应 `egressKey` 的示例网段，或直接在提供方配置中填写 `egressCidrs`。
+
 ```bash
 cp config.example.json config.json
-# 编辑 config.json：填写你的 publicBaseUrl、security.expectedPublicHost 和允许挂载的 allowedWorkspaceRoots
+# 编辑 config.json，填写专用域名、允许的工作区、实际出口网段和回调主机。
 npm run setup-auth
 ```
 
@@ -120,7 +188,7 @@ npm run waf
 
 ### 5. 绑定云端智能体
 
-在云端平台将 `https://<你的域名>/<provider>/<secret>/mcp` 添加为远程 MCP 连接器，然后把 [docs/cloud-agent-prompt.md](./docs/cloud-agent-prompt.md) 中的长期绑定提示词发给云端智能体完成订阅即可。
+在支持 MCP Events 的云端平台添加 `https://bridge.example.com/provider_a/<secret>/mcp` 形式的远程 MCP 地址，替换域名、提供方和密钥，再按 [docs/cloud-agent-prompt.md](./docs/cloud-agent-prompt.md) 订阅事件。自动唤醒需要云端支持 Webhook 订阅。
 
 也可以将仓库自带的通用 Agent Skill 模板 [skills/cloud-subagent-bridge/SKILL.md](./skills/cloud-subagent-bridge/SKILL.md) 装入本地编程智能体，让它自动遵循最小权限分级与两层续接规范。
 
@@ -131,7 +199,7 @@ npm run waf
 完整威胁模型与纵深防护清单见 [SECURITY.md](./SECURITY.md)。日常使用请牢记：
 
 1. **只暴露 `18766`**，绝不将 `18765` 暴露出本机回环；
-2. **`mode: "full"`（`allow_exec: true`）仅用于你信任的工作区**；审阅陌生第三方仓库请始终保持默认的 `mode: "readonly"`；
+2. 命令以桥接服务的本机账户权限运行。`write_subdir` 限制文件工具的写入范围，无法隔离 Shell 命令。仅为可信任务和工作区授予 `allow_exec`。
 3. 如本机使用 TUN/Fake-IP 代理工具，请把隧道流量（`cloudflared` / `argotunnel.com`）设为直连；出站 Webhook DNS 校验兼容 `198.18.0.0/15` Fake-IP 段，同时严格拦截回环、内网、云元数据与 CGNAT 地址。
 
 ---

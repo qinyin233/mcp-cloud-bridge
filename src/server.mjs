@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, redactText } from './config.mjs';
 import { BridgeStore } from './db.mjs';
 import { checkIdentities, authenticateLocal, authorizeRemote } from './identity.mjs';
-import { detectCommandShell } from './exec.mjs';
+import { detectCommandShell, shutdownCommands } from './exec.mjs';
 import { createLocalMcpHandler } from './mcp-local.mjs';
 import { createRemoteMcpHandler } from './mcp-remote.mjs';
 import { RemoteSecurityGuard, isLoopbackIp } from './security.mjs';
@@ -308,6 +308,7 @@ export function createBridgeServer(overrides = {}) {
         await new Promise((r) => localServer.close(r));
         throw err;
       }
+      store.scheduler.start();
       return {
         local: localServer.address(),
         remote: remoteServer.address(),
@@ -315,6 +316,8 @@ export function createBridgeServer(overrides = {}) {
       };
     },
     async stop() {
+      await store.scheduler.stop();
+      await shutdownCommands();
       await Promise.all([
         new Promise((r) => localServer.close(() => r())),
         new Promise((r) => remoteServer.close(() => r())),
@@ -333,7 +336,7 @@ if (isMain) {
     const remoteLocal = `${addrs.remoteProtocol}://${addrs.remote.address}:${addrs.remote.port}`;
     const enabled = [...config.enabledProviders.keys()];
     console.error('================================================================');
-    console.error('mcp-cloud-bridge v1.0.0 started (dual authenticated loopback listeners)');
+    console.error('mcp-cloud-bridge v1.2.0 started (dual authenticated loopback listeners)');
     console.error(`  Config file : ${config.configPath}${config.createdConfigFile ? ' (created)' : ''}`);
     console.error(`  SQLite DB   : ${config.resolvedDbPath}`);
     console.error(`  Local Port  : ${localUrl}  (loopback-only, never tunneled)`);

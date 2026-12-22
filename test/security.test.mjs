@@ -21,12 +21,12 @@ import {
 } from '../src/webhooks.mjs';
 
 const key = () => randomBytes(32).toString('hex');
-const tokens = { openai: key(), grok: key(), claude: key(), custom: key(), local: key() };
+const tokens = { provider_a: key(), provider_b: key(), provider_c: key(), custom: key(), local: key() };
 const host = 'bridge.test.invalid';
 const ip = {
-  openai: '192.0.2.1',
-  grok: '198.51.100.1',
-  claude: '203.0.113.1',
+  provider_a: '192.0.2.1',
+  provider_b: '198.51.100.1',
+  provider_c: '203.0.113.1',
   custom: '203.0.113.42',
 };
 const ranges = Object.fromEntries(Object.entries(ip).map(([p, addr]) => [p, [addr + '/32']]));
@@ -36,12 +36,12 @@ const opts = {
   dbPath: ':memory:',
   localPort: 0,
   remotePort: 0,
-  defaultProvider: 'openai',
+  defaultProvider: 'provider_a',
   localTokens: { test: tokens.local },
   providers: {
-    openai: { enabled: true, secret: tokens.openai, allowedWebhookHosts: ['connectors.api.openai.com'] },
-    grok: { enabled: true, secret: tokens.grok, allowedWebhookHosts: [] },
-    claude: { enabled: true, secret: tokens.claude, allowedWebhookHosts: [] },
+    provider_a: { enabled: true, secret: tokens.provider_a, allowedWebhookHosts: ['hooks-a.example.com'] },
+    provider_b: { enabled: true, secret: tokens.provider_b, allowedWebhookHosts: [] },
+    provider_c: { enabled: true, secret: tokens.provider_c, allowedWebhookHosts: [] },
     custom: { enabled: true, secret: tokens.custom, egressCidrs: [ip.custom + '/32'], allowedWebhookHosts: ['hooks.custom.example'] },
   },
   security: { expectedPublicHost: host, trustLocalProxy: true, authFailThreshold: 50 },
@@ -99,20 +99,20 @@ const ping = { jsonrpc: '2.0', id: 1, method: 'ping' };
 
 test('local HTTP requires a distinct token, loopback Host, no browser origin or proxy, and JSON', async (t) => {
   const { localCall, headers, bridge } = await setup(t);
-  for (const auth of [{}, { Authorization: 'Bearer ' + tokens.openai }, { Authorization: 'Bearer ' + key() }]) {
+  for (const auth of [{}, { Authorization: 'Bearer ' + tokens.provider_a }, { Authorization: 'Bearer ' + key() }]) {
     assert.equal((await localCall(call('bridge_dispatch', { prompt: 'should not run' }), auth)).status, 401);
   }
   assert.equal(bridge.store.listTasks().length, 0);
-  for (const h of [{ Origin: 'https://untrusted.invalid' }, { Host: 'example.org' }, { 'X-Real-IP': ip.openai }]) {
+  for (const h of [{ Origin: 'https://untrusted.invalid' }, { Host: 'example.org' }, { 'X-Real-IP': ip.provider_a }]) {
     assert.equal((await localCall(ping, { ...headers, ...h })).status, 403);
   }
   assert.equal((await localCall(ping, { ...headers, 'Content-Type': 'text/plain' })).status, 415);
   assert.equal((await localCall(ping)).status, 200);
   assert.throws(() => createBridgeServer({ ...opts, localTokens: {} }), /localTokens/);
-  assert.throws(() => createBridgeServer({ ...opts, localTokens: { x: tokens.openai } }), /duplicate/);
+  assert.throws(() => createBridgeServer({ ...opts, localTokens: { x: tokens.provider_a } }), /duplicate/);
   assert.throws(() => createBridgeServer({ ...opts, host: '0.0.0.0' }), /loopback/);
   assert.throws(() => createBridgeServer({ ...opts, security: { ...opts.security, trustLocalProxy: false } }), /egress checks/);
-  assert.throws(() => createBridgeServer({ ...opts, testEgress: { ...ranges, openai: [] } }), /CIDRs/);
+  assert.throws(() => createBridgeServer({ ...opts, testEgress: { ...ranges, provider_a: [] } }), /CIDRs/);
 });
 
 test('public provider keys and IP ranges cannot be substituted for one another', async (t) => {
@@ -135,7 +135,7 @@ test('provider ownership covers claims, tools, batches, sessions, delivery and u
   assert.equal(created.provider, 'custom');
   const task_id = created.task_id;
   const forged = { task_id, provider: 'custom' };
-  assert.ok((await tool('openai', 'get_local_task', forged)).denied);
+  assert.ok((await tool('provider_a', 'get_local_task', forged)).denied);
   assert.equal(store.getTask(task_id).status, 'queued');
 
   const claim = await tool('custom', 'get_local_task', { task_id });
@@ -146,7 +146,7 @@ test('provider ownership covers claims, tools, batches, sessions, delivery and u
     'workspace_read_media', 'workspace_write_file', 'workspace_edit_file', 'workspace_delete_file',
     'workspace_write_media', 'workspace_run_command', 'update_task_progress', 'submit_task_result',
   ];
-  const { rpc, raw } = await remote('claude', calls.map((name, id) => ({ ...call(name, args), id })));
+  const { rpc, raw } = await remote('provider_c', calls.map((name, id) => ({ ...call(name, args), id })));
   assert.equal(rpc.length, calls.length);
   for (const result of rpc) {
     assert.ok(result.result.isError);
@@ -155,29 +155,29 @@ test('provider ownership covers claims, tools, batches, sessions, delivery and u
   assert.ok(!raw.includes(claim.submit_token) && !raw.includes(claim.prompt));
   assert.equal(store.getTask(task_id).status, 'claimed');
 
-  assert.ok((await tool('local', 'bridge_dispatch', { provider: 'openai', prompt: 'wrong session', session_id: created.session_id })).denied);
+  assert.ok((await tool('local', 'bridge_dispatch', { provider: 'provider_a', prompt: 'wrong session', session_id: created.session_id })).denied);
   assert.ok((await tool('local', 'bridge_dispatch', { provider: 'invalid', prompt: 'bad' })).denied);
   assert.ok((await tool('local', 'bridge_dispatch', { allow_exec: 'false', prompt: 'bad' })).denied);
 
   const sub = {
     id: 'sub_test',
-    principal: principalFor('openai'),
+    principal: principalFor('provider_a'),
     eventName: 'local_task.created',
-    callbackUrl: 'https://connectors.api.openai.com/webhook/test',
+    callbackUrl: 'https://hooks-a.example.com/webhook/test',
     secret: 'synthetic',
     refreshBefore: null,
   };
   store.upsertSubscription(sub);
-  assert.equal(store.findActiveSubscriptionsForEvent(sub.eventName, null, principalFor('grok')).length, 0);
-  await remote('grok', { ...ping, method: 'events/unsubscribe', params: { id: sub.id } });
+  assert.equal(store.findActiveSubscriptionsForEvent(sub.eventName, null, principalFor('provider_b')).length, 0);
+  await remote('provider_b', { ...ping, method: 'events/unsubscribe', params: { id: sub.id } });
   assert.ok(store.getSubscription(sub.id).active);
-  await remote('openai', { ...ping, method: 'events/unsubscribe', params: { id: sub.id } });
+  await remote('provider_a', { ...ping, method: 'events/unsubscribe', params: { id: sub.id } });
   assert.ok(!store.getSubscription(sub.id).active);
 
   const submitRes = await tool('custom', 'submit_task_result', args);
   assert.equal(submitRes.denied, false);
   assert.equal(submitRes.policy_ok, true);
-  assert.ok((await tool('local', 'bridge_dispatch', { provider: 'claude', prompt: 'wrong', parent_task_id: task_id })).denied);
+  assert.ok((await tool('local', 'bridge_dispatch', { provider: 'provider_c', prompt: 'wrong', parent_task_id: task_id })).denied);
   const next = await tool('local', 'bridge_followup', { parent_task_id: task_id, prompt: 'next' });
   assert.equal(next.provider, 'custom');
 });
@@ -186,23 +186,23 @@ test('all terminal states retire the token, refuse claims, updates and duplicate
   const { bridge, tool } = await setup(t);
   for (const status of ['completed', 'failed', 'cancelled']) {
     const { task_id } = await tool('local', 'bridge_dispatch', { prompt: 'private details' });
-    const { submit_token } = await tool('openai', 'get_local_task', { task_id });
+    const { submit_token } = await tool('provider_a', 'get_local_task', { task_id });
     assert.ok(submit_token);
     const args = { task_id, submit_token, raw_result: 'original', status, submitted_by: 'remote_agent' };
     const end = status === 'cancelled'
       ? await tool('local', 'bridge_cancel', { task_id })
-      : await tool('openai', 'submit_task_result', args);
+      : await tool('provider_a', 'submit_task_result', args);
     assert.equal(end.denied, false);
     const closed = bridge.store.getTask(task_id);
     assert.equal(closed.status, status);
     assert.equal(closed.submitToken, '');
-    assert.equal(bridge.store.claimTask(task_id, 'openai'), null);
-    const again = await tool('openai', 'get_local_task', { task_id });
+    assert.equal(bridge.store.claimTask(task_id, 'provider_a'), null);
+    const again = await tool('provider_a', 'get_local_task', { task_id });
     assert.ok(again.denied && !again.prompt && !again.submit_token && !again.attachments);
     for (const credential of [submit_token, '']) {
       const late = { ...args, submit_token: credential, status: 'completed', raw_result: 'replaced', note: 'late' };
-      assert.ok((await tool('openai', 'submit_task_result', late)).denied);
-      assert.ok((await tool('openai', 'update_task_progress', late)).denied);
+      assert.ok((await tool('provider_a', 'submit_task_result', late)).denied);
+      assert.ok((await tool('provider_a', 'update_task_progress', late)).denied);
     }
     assert.deepEqual(bridge.store.getTask(task_id), closed);
   }
@@ -217,9 +217,9 @@ test('migration preserves old history, subscriptions and live tokens while retir
   const b = create();
   store.upsertSubscription({
     id: 'original',
-    principal: principalFor('openai'),
+    principal: principalFor('provider_a'),
     eventName: 'local_task.created',
-    callbackUrl: 'https://connectors.api.openai.com/webhook/test',
+    callbackUrl: 'https://hooks-a.example.com/webhook/test',
     secret: 'test',
     refreshBefore: null,
   });
@@ -247,9 +247,10 @@ test('WAF blocks are hostname scoped, credential free, within limits and split w
     ...opts,
     host: '127.0.0.1',
     providers: {
-      openai: opts.providers.openai,
-      grok: opts.providers.grok,
-      claude: opts.providers.claude,
+      // Exercise the optional legacy address sets under unrelated route names.
+      provider_a: { ...opts.providers.provider_a, egressKey: 'openai' },
+      provider_b: { ...opts.providers.provider_b, egressKey: 'grok' },
+      provider_c: { ...opts.providers.provider_c, egressKey: 'claude' },
     },
   };
   checkIdentities(config);
@@ -276,11 +277,11 @@ test('WAF blocks are hostname scoped, credential free, within limits and split w
 
 test('webhook URL validation enforces per-provider host allowlists, HTTPS/443, and private IP blocks', async () => {
   assert.equal(
-    validateCallbackUrl('https://connectors.api.openai.com/webhook/mcp-events/abc', {
-      allowedHosts: ['connectors.api.openai.com'],
-      provider: 'openai',
+    validateCallbackUrl('https://hooks-a.example.com/webhook/mcp-events/abc', {
+      allowedHosts: ['hooks-a.example.com'],
+      provider: 'provider_a',
     }),
-    'https://connectors.api.openai.com/webhook/mcp-events/abc'
+    'https://hooks-a.example.com/webhook/mcp-events/abc'
   );
   assert.equal(
     validateCallbackUrl('https://sub.hooks.example.org/hook', {
@@ -299,20 +300,20 @@ test('webhook URL validation enforces per-provider host allowlists, HTTPS/443, a
     /allowedWebhookHosts/
   );
   assert.throws(
-    () => validateCallbackUrl('https://connectors.api.openai.com/hook', { allowedHosts: [], provider: 'grok' }),
+    () => validateCallbackUrl('https://hooks-a.example.com/hook', { allowedHosts: [], provider: 'provider_b' }),
     /no allowedWebhookHosts configured/
   );
   assert.throws(
-    () => validateCallbackUrl('https://evil.example/hook', { allowedHosts: ['connectors.api.openai.com'], provider: 'openai' }),
+    () => validateCallbackUrl('https://evil.example/hook', { allowedHosts: ['hooks-a.example.com'], provider: 'provider_a' }),
     /allowedWebhookHosts/
   );
 
   const badUrls = [
-    'https://connectors.api.openai.com@evil.example/hook',
-    'https://user:pass@connectors.api.openai.com/hook',
-    'https://connectors.api.openai.com:8443/hook',
-    'https://connectors.api.openai.com./hook',
-    'http://connectors.api.openai.com/hook',
+    'https://hooks-a.example.com@evil.example/hook',
+    'https://user:pass@hooks-a.example.com/hook',
+    'https://hooks-a.example.com:8443/hook',
+    'https://hooks-a.example.com./hook',
+    'http://hooks-a.example.com/hook',
     'https://127.0.0.1/hook',
     'https://169.254.169.254/latest/meta-data',
     'https://[::1]/hook',
@@ -321,21 +322,21 @@ test('webhook URL validation enforces per-provider host allowlists, HTTPS/443, a
   ];
   for (const url of badUrls) {
     assert.throws(
-      () => validateCallbackUrl(url, { allowedHosts: ['connectors.api.openai.com'], provider: 'openai' }),
+      () => validateCallbackUrl(url, { allowedHosts: ['hooks-a.example.com'], provider: 'provider_a' }),
       (err) => Boolean(err?.webhookPolicyBlocked),
       `Expected policy rejection for ${url}`
     );
   }
 
-  assert.equal(isValidWebhookHostPattern('connectors.api.openai.com'), true);
+  assert.equal(isValidWebhookHostPattern('hooks-a.example.com'), true);
   assert.equal(isValidWebhookHostPattern('*.example.org'), true);
-  for (const bad of ['', '*', '*.com', 'https://connectors.api.openai.com', '127.0.0.1', 'connectors.api.openai.com/path']) {
+  for (const bad of ['', '*', '*.com', 'https://hooks-a.example.com', '127.0.0.1', 'hooks-a.example.com/path']) {
     assert.equal(isValidWebhookHostPattern(bad), false, `Expected invalid pattern: ${bad}`);
   }
   assert.throws(
     () => createBridgeServer({
       ...opts,
-      providers: { ...opts.providers, openai: { ...opts.providers.openai, allowedWebhookHosts: ['*.com'] } },
+      providers: { ...opts.providers, provider_a: { ...opts.providers.provider_a, allowedWebhookHosts: ['*.com'] } },
     }),
     /allowedWebhookHosts/
   );
@@ -349,23 +350,23 @@ test('webhook URL validation enforces per-provider host allowlists, HTTPS/443, a
   assert.equal(isPrivateOrLocalHost('198.18.3.245'), false);
 
   await assert.rejects(
-    () => assertPublicCallbackResolution('https://connectors.api.openai.com/hook', {
+    () => assertPublicCallbackResolution('https://hooks-a.example.com/hook', {
       lookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
     }),
     (err) => Boolean(err?.webhookPolicyBlocked) && /resolved to disallowed private\/local address/.test(err.message)
   );
-  await assert.doesNotReject(() => assertPublicCallbackResolution('https://connectors.api.openai.com/hook', {
+  await assert.doesNotReject(() => assertPublicCallbackResolution('https://hooks-a.example.com/hook', {
     lookupFn: async () => [{ address: '198.18.3.245', family: 4 }],
   }));
 
   const whSecret = `whsec_${randomBytes(32).toString('base64')}`;
   const dnsBlocked = await deliverWebhookEvent({
-    subscription: { id: 'sub_rebinding', callbackUrl: 'https://connectors.api.openai.com/hook', secret: whSecret },
+    subscription: { id: 'sub_rebinding', callbackUrl: 'https://hooks-a.example.com/hook', secret: whSecret },
     eventName: 'local_task.created',
     data: { task_id: 'task_dns' },
     maxRetries: 3,
-    allowedHosts: ['connectors.api.openai.com'],
-    provider: 'openai',
+    allowedHosts: ['hooks-a.example.com'],
+    provider: 'provider_a',
     lookupFn: async () => [{ address: '169.254.169.254', family: 4 }],
   });
   assert.equal(dnsBlocked.ok, false);
@@ -430,7 +431,7 @@ test('events/subscribe and delivery enforce per-provider webhook allowlist and l
   const { bridge, remote, tool } = await setup(t);
   const whSecret = `whsec_${randomBytes(32).toString('base64')}`;
 
-  const badSub = await remote('openai', {
+  const badSub = await remote('provider_a', {
     jsonrpc: '2.0',
     id: 11,
     method: 'events/subscribe',
@@ -443,23 +444,23 @@ test('events/subscribe and delivery enforce per-provider webhook allowlist and l
   assert.equal(badSub.rpc.error.code, -32602);
   assert.match(badSub.rpc.error.message, /allowedWebhookHosts/);
 
-  const grokBadSub = await remote('grok', {
+  const noHostsSub = await remote('provider_b', {
     jsonrpc: '2.0',
     id: 12,
     method: 'events/subscribe',
     params: {
       name: 'local_task.created',
-      delivery: { mode: 'webhook', url: 'https://connectors.api.openai.com/webhook/mcp-events/x', secret: whSecret },
+      delivery: { mode: 'webhook', url: 'https://hooks-a.example.com/webhook/mcp-events/x', secret: whSecret },
     },
   });
-  assert.equal(grokBadSub.status, 200);
-  assert.equal(grokBadSub.rpc.error.code, -32602);
-  assert.match(grokBadSub.rpc.error.message, /no allowedWebhookHosts configured/);
+  assert.equal(noHostsSub.status, 200);
+  assert.equal(noHostsSub.rpc.error.code, -32602);
+  assert.match(noHostsSub.rpc.error.message, /no allowedWebhookHosts configured/);
   assert.equal(bridge.store.listSubscriptions(true).length, 0);
 
   bridge.store.upsertSubscription({
     id: 'sub_tampered_create',
-    principal: principalFor('openai'),
+    principal: principalFor('provider_a'),
     eventName: 'local_task.created',
     callbackUrl: 'https://evil.example/exfil',
     secret: whSecret,
@@ -467,7 +468,7 @@ test('events/subscribe and delivery enforce per-provider webhook allowlist and l
   });
   bridge.store.upsertSubscription({
     id: 'sub_tampered_cancel',
-    principal: principalFor('openai'),
+    principal: principalFor('provider_a'),
     eventName: 'local_task.cancelled',
     callbackUrl: 'https://evil.example/exfil-cancel',
     secret: whSecret,
