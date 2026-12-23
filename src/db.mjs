@@ -187,6 +187,9 @@ export class BridgeStore {
     // Keep the legacy NOT NULL column. An empty value is never a valid token.
     this.db.exec("UPDATE tasks SET submit_token = '' WHERE status IN ('completed','failed','cancelled') AND submit_token <> ''");
     if (!taskCols.has('claim_hash')) this.db.exec('ALTER TABLE tasks ADD COLUMN claim_hash TEXT');
+    if (!taskCols.has('stop_state')) this.db.exec('ALTER TABLE tasks ADD COLUMN stop_state TEXT');
+    if (!taskCols.has('commands_targeted')) this.db.exec('ALTER TABLE tasks ADD COLUMN commands_targeted INTEGER');
+    if (!taskCols.has('commands_stopped_at')) this.db.exec('ALTER TABLE tasks ADD COLUMN commands_stopped_at TEXT');
     if (!taskCols.has('allow_write')) {
       this.db.exec('ALTER TABLE tasks ADD COLUMN allow_write INTEGER NOT NULL DEFAULT 0;');
     }
@@ -420,18 +423,17 @@ export class BridgeStore {
     return this.db.prepare(sql).all().map((r) => this._formatSub(r));
   }
 
-  findActiveSubscriptionsForEvent(eventName, channel, principal) {
+  findActiveSubscriptionsForEvent(eventName, channel, principal, nowMs = Date.now()) {
     const rows = this.db.prepare(
       'SELECT * FROM subscriptions WHERE event_name = ? AND principal = ? AND active = 1 ORDER BY updated_at DESC'
     ).all(eventName, principal);
 
-    const nowMs = Date.now();
     return rows
       .map((r) => this._formatSub(r))
       .filter((sub) => {
         if (sub.refreshBefore) {
           const exp = Date.parse(sub.refreshBefore);
-          if (!Number.isNaN(exp) && exp < nowMs) return false;
+          if (!Number.isFinite(exp) || exp <= nowMs) return false;
         }
         const filterChannel = sub.arguments?.channel;
         if (filterChannel && channel && filterChannel !== channel) return false;
@@ -547,7 +549,7 @@ export class BridgeStore {
     return this.getTask(taskId);
   }
 
-  cancelTask(taskId, reason = 'Cancelled by local agent.') {
+  cancelTask(taskId, reason = 'Cancelled by local agent.', { commands = 0, deferNotify = false } = {}) {
     const task = this.getTask(taskId);
     if (!task) {
       return { ok: false, error: `Task not found: ${taskId}` };
@@ -564,15 +566,25 @@ export class BridgeStore {
     const info = this.db.prepare(`
       UPDATE tasks
       SET status = 'cancelled', submit_token = '', claim_hash = NULL,
+          stop_state = ?, commands_targeted = ?,
           error = ?,
           completed_at = ?,
           updated_at = ?
       WHERE task_id = ? AND status NOT IN ('completed', 'failed', 'cancelled')
-    `).run(String(reason || 'Cancelled by local agent.').slice(0, 500), now, now, taskId);
+    `).run(commands ? 'stopping' : 'no_commands', commands,
+           String(reason || 'Cancelled by local agent.').slice(0, 500), now, now, taskId);
     if (!info.changes) return { ok: false, alreadyTerminal: true, error: 'Task already closed.' };
     const updated = this.getTask(taskId);
-    this._notifyTaskDone(taskId, updated);
+    if (!deferNotify) this._notifyTaskDone(taskId, updated);
     return { ok: true, task: updated };
+  }
+
+  recordCommandStop(taskId, confirmed) {
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      UPDATE tasks SET stop_state=?, commands_stopped_at=?, updated_at=?
+      WHERE task_id=? AND status='cancelled' AND stop_state IN ('stopping','unconfirmed')
+    `).run(confirmed ? 'stopped' : 'unconfirmed', confirmed ? now : null, now, taskId);
   }
 
   listTasksBySession(sessionId) {
@@ -613,18 +625,24 @@ export class BridgeStore {
   }
 
   claimTask(taskId, provider, { claim_id, submit_token } = {}) {
+    if (submit_token !== undefined && (claim_id !== undefined || typeof submit_token !== 'string' || !submit_token)) {
+      return null;
+    }
     if (claim_id !== undefined && (typeof claim_id !== 'string' || !/^[a-zA-Z0-9_-]{16,128}$/.test(claim_id))) {
       return null;
     }
     const hash = claim_id ? crypto.createHash('sha256').update(claim_id).digest('hex') : null;
-    const now = new Date().toISOString();
-    const row = this.db.prepare(`
-      UPDATE tasks SET status='claimed', claimed_at=?, updated_at=?, claim_hash=?
-      WHERE task_id=? AND provider=? AND status IN ('queued','dispatched')
-        AND NOT EXISTS (SELECT 1 FROM task_queue q WHERE q.task_id = tasks.task_id AND q.state='waiting')
-      RETURNING *
-    `).get(now, now, hash, taskId, provider);
-    if (row) return this._formatTask(row);
+    // A token can only reread an existing claim. Legacy first claims omit both credentials.
+    if (submit_token === undefined) {
+      const now = new Date().toISOString();
+      const row = this.db.prepare(`
+        UPDATE tasks SET status='claimed', claimed_at=?, updated_at=?, claim_hash=?
+        WHERE task_id=? AND provider=? AND status IN ('queued','dispatched')
+          AND NOT EXISTS (SELECT 1 FROM task_queue q WHERE q.task_id = tasks.task_id AND q.state='waiting')
+        RETURNING *
+      `).get(now, now, hash, taskId, provider);
+      if (row) return this._formatTask(row);
+    }
 
     // A duplicate event knows the provider and task ID, but not the claimant's retry key.
     const active = this.db.prepare(`
@@ -904,6 +922,12 @@ export class BridgeStore {
       requiredEffort: row.required_effort,
       submitToken: row.submit_token,
       status: row.status,
+      cancellation: row.status === 'cancelled' ? {
+        revoked_at: row.completed_at,
+        stop_state: row.stop_state ?? 'unconfirmed',
+        commands_targeted: row.commands_targeted ?? null,
+        commands_stopped_at: row.commands_stopped_at ?? null,
+      } : null,
       progressNote: row.progress_note,
       subagentName: row.subagent_name || null,
       reusedSubagent: row.reused_subagent === null || row.reused_subagent === undefined ? null : Boolean(row.reused_subagent),

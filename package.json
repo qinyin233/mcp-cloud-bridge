@@ -1,6 +1,6 @@
 {
   "name": "mcp-cloud-bridge",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Zero-dependency dual-port local MCP bridge connecting local AI coding agents to remote cloud AI agents via MCP Events, with hardened workspace sandboxing, multi-provider isolation, two-layer session continuation, and multimodal transfer.",
   "type": "module",
   "license": "MIT",

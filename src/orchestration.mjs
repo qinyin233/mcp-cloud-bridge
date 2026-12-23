@@ -3,7 +3,7 @@ import { isolationTools, runIsolationTool, restoreIsolations } from './isolation
 import { sharingTools, runSharingTool } from './sharing.mjs';
 import { createScheduler, groupTasks, groupStatus } from './scheduler.mjs';
 import { isolationSchema, enqueue } from './dispatch.mjs';
-import { cancelTaskCommands } from './exec.mjs';
+import { activeCommandCount, stopCommandTrees } from './exec.mjs';
 import { continuationPlan } from './continuation.mjs';
 import { appendEvent } from './control.mjs';
 
@@ -87,6 +87,30 @@ export function orchestration({ store, config, prefix, base, push, pushCancel, s
   ]);
   const status = (id) => groupStatus(store, id, summarize);
 
+  // A slow OS stop must not delay the cloud interrupt indefinitely. Keep the
+  // writer reservation until all registered commands close, even after a timeout.
+  async function stopAfterRevocation(task) {
+    const id = task.taskId;
+    const pending = stopCommandTrees(id).then(({ targeted, confirmed }) => {
+      if (store.db.isOpen === false) return;
+      try {
+        if (task.cancellation.commands_targeted) {
+          store.recordCommandStop(id, confirmed && targeted === task.cancellation.commands_targeted);
+        }
+      } finally {
+        scheduler.release(id);
+      }
+    });
+    let timer;
+    try {
+      const timeout = new Promise(resolve => { timer = setTimeout(() => resolve('timeout'), 5000); });
+      if (await Promise.race([pending, timeout]) === 'timeout') store.recordCommandStop(id, false);
+    } finally {
+      clearTimeout(timer);
+    }
+    return store.getTask(id);
+  }
+
   function cancel(tasks, reason, groupId) {
     const cancelled = [];
     const now = new Date().toISOString();
@@ -97,7 +121,9 @@ export function orchestration({ store, config, prefix, base, push, pushCancel, s
         const wasWaiting = store.db
           .prepare("SELECT 1 FROM task_queue WHERE task_id=? AND state='waiting'")
           .get(task.taskId);
-        const res = store.cancelTask(task.taskId, reason);
+        const res = store.cancelTask(task.taskId, reason, {
+          commands: activeCommandCount(task.taskId), deferNotify: true,
+        });
         if (!res.ok) throw Error(res.error);
         appendEvent(store, task.taskId, 'cancelled', { reason });
         cancelled.push({ task: res.task, wasWaiting });
@@ -111,26 +137,24 @@ export function orchestration({ store, config, prefix, base, push, pushCancel, s
     }
     // Revoke the entire group before the first asynchronous process stop.
     for (const item of cancelled) if (!item.wasWaiting) scheduler.lock(item.task);
+    for (const { task } of cancelled) store._notifyTaskDone(task.taskId, task);
     return Promise.all(
-      cancelled.map(async ({ task, wasWaiting }) => {
-        let killed = 0;
-        try {
-          killed = await cancelTaskCommands(task.taskId);
-        } finally {
-          scheduler.release(task.taskId);
-        }
+      cancelled.map(async ({ task: revoked, wasWaiting }) => {
+        const task = await stopAfterRevocation(revoked);
+        const targeted = task.cancellation.commands_targeted;
         store.recordSecurityEvent({
           eventType: 'task_cancelled',
           clientIp: '127.0.0.1',
           taskId: task.taskId,
-          detail: 'Cancelled by local agent (killed_processes=' + killed + '): ' + reason,
+          detail: 'Cancelled by local agent (commands_targeted=' + targeted +
+            ', stop_state=' + task.cancellation.stop_state + '): ' + reason,
         });
         const notification = wasWaiting
           ? { attempted: 0, succeeded: 0, deliveries: [] }
-          : await pushCancel(task, reason, killed);
+          : await pushCancel(task, reason, targeted);
         return {
           cancelled: true,
-          killed_processes: killed,
+          killed_processes: targeted, // Legacy count of commands targeted, not individual processes.
           cancel_webhook_push: notification,
           ...summarize(task, store),
         };

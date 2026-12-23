@@ -64,7 +64,7 @@ const active = (store) =>
     .prepare(
       "SELECT workspace,allow_write,allow_exec,write_subdir FROM tasks WHERE workspace IS NOT NULL AND status NOT IN ('completed','failed','cancelled')",
     )
-    .all();
+    .all().concat((store.scheduler?.closingTasks?.() ?? []).filter(task => task.workspace));
 const overlaps = (a, b) => isPathInside(a, b) || isPathInside(b, a);
 const stat = (p) => fs.lstatSync(p, { throwIfNoEntry: false });
 

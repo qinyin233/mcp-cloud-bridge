@@ -1,3 +1,4 @@
+import { dispatchHint, cancelHint, localInstructions, subscriptionCoverage } from './event-routing.mjs';
 import { orchestration } from './orchestration.mjs';
 import { taskExtras } from './dispatch.mjs';
 import { principalFor } from './identity.mjs';
@@ -178,7 +179,7 @@ function buildLocalTools(config) {
     {
       name: 'bridge_cancel',
       description:
-        'Soft circuit-breaker: immediately mark a non-terminal task as cancelled, cut off all workspace read/write/exec/result permissions for that task, terminate any running local command process tree, and emit local_task.cancelled to subscribers.',
+        'Revoke task access and request local command termination. Check cancellation.stop_state separately from task status. Cloud interruption via local_task.cancelled is best effort.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -239,11 +240,13 @@ function buildLocalTools(config) {
     {
       name: 'bridge_subscriptions',
       description:
-        'Inspect active remote MCP Event subscriptions, refreshBefore expiration times, and last webhook delivery status.',
+        'Check coverage.events for one provider and channel before dispatch. The subscriptions list and active_count cover all providers. Check refresh_before and last delivery separately.',
       inputSchema: {
         type: 'object',
         properties: {
-          include_inactive: { type: 'boolean', description: 'Default false.' },
+          provider: { type: 'string', description: 'Enabled provider for coverage. Defaults to the configured default provider.' },
+          channel: { type: 'string', description: 'Task channel for coverage. Omit for tasks without a channel.' },
+          include_inactive: { type: 'boolean', description: 'Include inactive entries in the global list only.' },
         },
         additionalProperties: false,
       },
@@ -251,7 +254,7 @@ function buildLocalTools(config) {
     {
       name: 'bridge_redeliver',
       description:
-        'Re-send the local_task.created webhook for a non-terminal task if the previous webhook push failed or was missed.',
+        'Retry only local_task.created for an admitted, unclaimed task after delivery finishes. Check subscriptions and task status first. Never use this for control or cancellation.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -336,6 +339,7 @@ function summarizeTask(task, store) {
     created_at: task.createdAt,
     claimed_at: task.claimedAt,
     completed_at: task.completedAt,
+    cancellation: task.cancellation,
     updated_at: task.updatedAt,
   };
 }
@@ -352,7 +356,7 @@ async function pushTaskToSubscribers({ store, config, task, log }) {
     };
   }
 
-  const {targetSubagentName, suggestedTaskName, isFollowup, instruction} = continuationPlan(task);
+  const { targetSubagentName, suggestedTaskName } = continuationPlan(task);
   const eventData = {
     task_id: task.taskId,
     session_id: task.sessionId,
@@ -369,9 +373,7 @@ async function pushTaskToSubscribers({ store, config, task, log }) {
     required_model: task.requiredModel,
     required_effort: task.requiredEffort,
     created_at: task.createdAt,
-    dispatch_hint: isFollowup
-      ? 'Call get_local_task(' + task.taskId + '). ' + instruction
-      : `Call get_local_task("${task.taskId}"), execute or delegate to a remote worker named "${suggestedTaskName}" matching execution_contract (run multiple tasks in parallel across different sessions; never mix task_id/submit_token; report subagent_name when applicable), and submit verbatim output via submit_task_result.`,
+    dispatch_hint: dispatchHint,
   };
 
   const allowedHosts = getAllowedWebhookHosts(config, task.provider);
@@ -449,7 +451,8 @@ async function pushCancelToSubscribers({ store, config, task, reason, killedProc
     reason,
     killed_local_processes: killedProcesses,
     cancelled_at: task.completedAt || new Date().toISOString(),
-    cancel_hint: `Task "${task.taskId}" was atomically cancelled locally (all workspace/submit permissions revoked). Request interrupting native subagent "${task.subagentName || suggestedTaskName}" if still running.`,
+    cancellation: task.cancellation,
+    cancel_hint: cancelHint,
   };
   const allowedHosts = getAllowedWebhookHosts(config, task.provider);
   const results = [];
@@ -537,6 +540,7 @@ export function createLocalMcpHandler({ store, config, log }) {
             capabilities: {
               tools: { listChanged: false },
             },
+            instructions: localInstructions('bridge'),
             serverInfo: {
               name: 'mcp-cloud-bridge-local',
               version,
@@ -634,6 +638,11 @@ export function createLocalMcpHandler({ store, config, log }) {
         }
 
         if (toolName === 'bridge_subscriptions') {
+          const provider = args.provider ?? config.defaultProvider;
+          const channel = args.channel ?? null;
+          if (!config.enabledProviders.has(provider) || (channel !== null && typeof channel !== 'string')) {
+            return { jsonrpc: '2.0', id, result: toolErr('Expected an enabled provider and an optional channel string.') };
+          }
           const subs = store.listSubscriptions({ includeInactive: Boolean(args.include_inactive) });
           const nowMs = Date.now();
           const sanitized = subs.map((s) => {
@@ -652,7 +661,7 @@ export function createLocalMcpHandler({ store, config, log }) {
               arguments: s.arguments,
               callback_host: callbackHost,
               active: s.active,
-              expired: remainingMinutes !== null ? remainingMinutes < 0 : false,
+              expired: Boolean(s.refreshBefore) && (!Number.isFinite(expMs) || expMs <= nowMs),
               refresh_before: s.refreshBefore,
               remaining_minutes: remainingMinutes,
               last_delivery_at: s.lastDeliveryAt,
@@ -665,6 +674,7 @@ export function createLocalMcpHandler({ store, config, log }) {
             jsonrpc: '2.0',
             id,
             result: toolOk({
+              coverage: subscriptionCoverage(store, principalFor(provider), provider, channel, nowMs),
               active_count: sanitized.filter((s) => s.active && !s.expired).length,
               subscriptions: sanitized,
             }),

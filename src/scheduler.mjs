@@ -205,6 +205,8 @@ export function createScheduler({ store, config, push, log }) {
     return sends;
   }
   function start() {
+    // A prior process cannot supply an exit confirmation after a restart.
+    db.prepare("UPDATE tasks SET stop_state='unconfirmed' WHERE status='cancelled' AND stop_state='stopping'").run();
     // A crash may interrupt a send. Only retry an unclaimed task lacking a
     // confirmed delivery. Existing active workers keep their original slot.
     db.exec(`UPDATE task_queue SET state=CASE WHEN
@@ -296,6 +298,7 @@ export function createScheduler({ store, config, push, log }) {
     wait,
     notify,
     lock,
+    closingTasks: () => [...closing.values()],
     release,
     renew,
     redeliver,

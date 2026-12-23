@@ -140,20 +140,23 @@ export function buildSafeEnv(baseEnv = process.env, extraEnv = null) {
   return safe;
 }
 
-function killProcessTree(pid) {
-  if (!pid || pid <= 0) return Promise.resolve();
+async function killProcessTree(pid) {
+  if (!pid || pid <= 0) return false;
   if (process.platform === 'win32') {
     return new Promise((resolve) => {
-      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      const exe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+      const killer = spawn(exe, ['/PID', String(pid), '/T', '/F'], {
         windowsHide: true,
         stdio: 'ignore',
+        timeout: 5000,
       });
-      killer.on('error', () => resolve());
-      killer.on('close', () => resolve());
+      killer.once('error', () => resolve(false));
+      killer.once('close', code => resolve(code === 0));
     });
   }
   try {
     process.kill(-pid, 'SIGKILL');
+    return true;
   } catch {
     try {
       process.kill(pid, 'SIGKILL');
@@ -161,13 +164,17 @@ function killProcessTree(pid) {
       // already exited
     }
   }
-  return Promise.resolve();
+  return false;
 }
 
 const activeProcsByTask = new Map();
 
+export function activeCommandCount(taskId) {
+  return activeProcsByTask.get(taskId)?.size ?? 0;
+}
+
 export function hasActiveCommands(taskId) {
-  return Boolean(activeProcsByTask.get(taskId)?.size);
+  return activeCommandCount(taskId) > 0;
 }
 
 function registerActiveProc(taskId, entry) {
@@ -192,11 +199,22 @@ function unregisterActiveProc(taskId, entry) {
 // A terminal task drops its buffered logs, while an explicit pause can retain them.
 export const backgroundJobsByTask = new Map();
 
-export async function cancelTaskCommands(taskId, { preserveJobs = false } = {}) {
+// A closed shell alone is not proof that the request to terminate its tree succeeded.
+export async function stopCommandTrees(taskId, { preserveJobs = false } = {}) {
   const active = [...(activeProcsByTask.get(taskId) || [])];
   if (!preserveJobs) backgroundJobsByTask.delete(taskId);
-  await Promise.allSettled(active.map(entry => entry.stop()));
-  return active.length;
+  const results = await Promise.allSettled(active.map(async entry => {
+    await entry.stop();
+    return entry.treeStop;
+  }));
+  return {
+    targeted: active.length,
+    confirmed: results.every(r => r.status === 'fulfilled' && r.value === true),
+  };
+}
+
+export async function cancelTaskCommands(taskId, options) {
+  return (await stopCommandTrees(taskId, options)).targeted;
 }
 
 export async function shutdownCommands() {
@@ -316,12 +334,13 @@ export function startWorkspaceCommand(
     if (!closed && !stopping) {
       timedOut = timeout;
       cancelled = !timeout;
-      stopping = killProcessTree(child.pid);
+      stopping = killProcessTree(child.pid).catch(() => false);
     }
     return handle.done;
   }
   const handle = {
     stdout, stderr, stop, stdin: child.stdin,
+    get treeStop() { return stopping; },
     timeout_seconds: effectiveTimeoutSec, startedAt,
   };
   // The process can close its pipe before a pending write completes.

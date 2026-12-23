@@ -1,3 +1,4 @@
+import { cancelHint, claimHint, remoteInstructions, workerPolicy } from './event-routing.mjs';
 import { remoteSharingTools, runSharingTool, sharingSummary } from './sharing.mjs';
 import { beginAcceptanceCheck, acceptanceInfo } from './acceptance.mjs';
 import { dependencies } from './scheduler.mjs';
@@ -29,12 +30,12 @@ import {
 
 import { remoteVersions as SUPPORTED_VERSIONS, version } from './protocol.mjs';
 
+const nullableText = { type: ['string', 'null'] };
 const EVENT_DEFINITIONS = [
   controlEvent,
   {
     name: 'local_task.created',
-    description:
-      'Emitted whenever a local Agent dispatches a new task (or follow-up turn) for a remote cloud agent or subagent to execute.',
+    description: 'Newly admitted task or followup. ' + claimHint,
     delivery: ['webhook'],
     inputSchema: {
       type: 'object',
@@ -50,17 +51,17 @@ const EVENT_DEFINITIONS = [
       type: 'object',
       properties: {
         task_id: { type: 'string' },
-        session_id: { type: 'string' },
-        parent_task_id: { type: 'string' },
+        session_id: nullableText,
+        parent_task_id: nullableText,
         suggested_task_name: { type: 'string' },
-        target_subagent_name: { type: 'string' },
-        continuation_mode: { type: 'string' },
-        channel: { type: 'string' },
+        target_subagent_name: nullableText,
+        continuation_mode: nullableText,
+        channel: nullableText,
         has_workspace: { type: 'boolean' },
         has_attachments: { type: 'boolean' },
         allow_write: { type: 'boolean' },
         allow_exec: { type: 'boolean' },
-        write_subdir: { type: 'string' },
+        write_subdir: nullableText,
         required_model: { type: 'string' },
         required_effort: { type: 'string' },
         created_at: { type: 'string' },
@@ -71,8 +72,7 @@ const EVENT_DEFINITIONS = [
   },
   {
     name: 'local_task.cancelled',
-    description:
-      'Emitted immediately after the local bridge atomically cancels a task, cuts off workspace access, and terminates local child processes—allowing the remote orchestrator to request interrupting any running worker or subagent.',
+    description: 'Local task access has been revoked. ' + cancelHint,
     delivery: ['webhook'],
     inputSchema: {
       type: 'object',
@@ -88,13 +88,22 @@ const EVENT_DEFINITIONS = [
       type: 'object',
       properties: {
         task_id: { type: 'string' },
-        session_id: { type: 'string' },
-        subagent_name: { type: 'string' },
+        session_id: nullableText,
+        subagent_name: nullableText,
         suggested_task_name: { type: 'string' },
-        channel: { type: 'string' },
+        channel: nullableText,
         reason: { type: 'string' },
         killed_local_processes: { type: 'integer' },
         cancelled_at: { type: 'string' },
+        cancellation: {
+          type: 'object',
+          properties: {
+            revoked_at: { type: 'string' },
+            stop_state: { type: 'string', enum: ['stopping', 'stopped', 'no_commands', 'unconfirmed'] },
+            commands_targeted: { type: ['integer','null'] },
+            commands_stopped_at: nullableText,
+          },
+        },
         cancel_hint: { type: 'string' },
       },
       required: ['task_id', 'cancelled_at'],
@@ -111,8 +120,7 @@ const REMOTE_TOOLS = [
   controlTool, ...jobTools, ...explorationTools, ...remoteSharingTools,
   {
     name: 'get_local_task',
-    description:
-      'Claim and fetch the full prompt, optional context, submit_token, and execution_contract for a local_task.created event. Call this first when woken up by local_task.created.',
+    description: 'Fetch prompt, credentials, continuation and execution_contract on local_task.created. ' + claimHint,
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -124,8 +132,8 @@ const REMOTE_TOOLS = [
       properties: {
         task_id: { type: 'string', description: 'Task ID received in the local_task.created webhook payload.' },
         claim_id: { type: 'string', pattern: '^[a-zA-Z0-9_-]{16,128}$',
-          description: 'Generate a private random key per worker before claiming. Reuse it only to recover the same claim.' },
-        submit_token: { type: 'string', description: 'For re-reading an existing claim instead of using claim_id.' },
+          description: 'Generate a private random key per worker before claiming. Reuse it only for the same claim. Omit submit_token.' },
+        submit_token: { type: 'string', description: 'Only for rereading this task after claiming it. Use the token issued for this task and omit claim_id.' },
       },
       required: ['task_id'],
       additionalProperties: false,
@@ -611,8 +619,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
               name: 'mcp-cloud-bridge-remote',
               version,
             },
-            instructions:
-              'When woken by local_task.created, call get_local_task(task_id), execute the task (or delegate to a native subagent matching execution_contract), use scoped workspace tools when allowed, and submit the verbatim result via submit_task_result. When multiple local_task.created events arrive concurrently for different sessions, execute or spawn independent workers in parallel without serializing them and never mix task_id or submit_token across tasks.',
+            instructions: remoteInstructions(),
           },
         };
       }
@@ -911,8 +918,9 @@ export function createRemoteMcpHandler({ store, config, log }) {
             },
             execution_contract: {
               control: controlInstruction,
+              cancellation: cancelHint,
               dependencies: 'depends_on controls execution order. Private copies are taken at dispatch. Do not assume that upstream edits have been merged. Read shared entries for peer findings.',
-              verification: 'Run required_checks exactly from the workspace root after final edits, generators first. Verify required_files. Wait for all commands or stop unwanted jobs before completion, even without criteria. On waiting_for_commands wait or stop, then resubmit. On repair=true follow the repair instruction on this task. Report a failure if blocked. Do not end before accepted=true.',
+              verification: 'Run required_checks exactly from the workspace root after final edits, generators first. Verify required_files. Wait for all commands or stop unwanted jobs before completion, even without criteria. On waiting_for_commands wait or stop, then resubmit. On repair=true follow the repair instruction on this task. Report a failure if blocked. Stop on accepted=true, cancellation or revoked access.',
               required_model: task.requiredModel,
               required_reasoning_effort: task.requiredEffort,
               forbid_silent_downgrade: task.requiredModel !== 'auto' || task.requiredEffort !== 'auto',
@@ -924,8 +932,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
                 'If a spawned subagent cannot call bridge MCP tools directly, the orchestrator MUST copy the subagent output verbatim (zero edits, zero summaries, zero extra framing) into raw_result with submitted_by="parent_verbatim".',
               failure_policy:
                 'If unable to satisfy a specific required_model or required_reasoning_effort (when not "auto"), call submit_task_result with status="failed" and explain why instead of silently downgrading.',
-              concurrency_policy:
-                'When multiple local_task.created events arrive concurrently for DIFFERENT sessions, run or spawn independent workers in parallel immediately—do NOT queue or serialize them—and NEVER mix task_id or submit_token across tasks. Turns within the SAME session_id are serialized.',
+              concurrency_policy: workerPolicy,
               workspace_access: !hasWorkspace
                 ? 'none'
                 : writeEnabled

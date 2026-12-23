@@ -1,3 +1,4 @@
+import { controlHint } from './event-routing.mjs';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { timingSafeEqualStr } from './db.mjs';
@@ -56,7 +57,7 @@ export function localControlTools(prefix) {
     ],
     [
       'progress',
-      'Read the durable timeline of instructions, acknowledgements and progress with an exclusive after_id cursor.',
+      'Read the timeline using next_id as the next after_id. Check acknowledged separately from delivered. A successful webhook alone does not prove the worker read a message.',
       schema({ after_id: cursor, wait_seconds: wait, limit: { type: 'integer', minimum: 1, maximum: 100 } }),
     ],
   ].map(([action, description, inputSchema]) => ({ name: prefix + '_' + action, description, inputSchema }));
@@ -64,20 +65,24 @@ export function localControlTools(prefix) {
 export const controlTool = {
   name: 'get_task_control',
   description:
-    'Read pending instructions and media. After acting on them acknowledge through the last delivered id with ack_control_id. While paused poll with wait_seconds up to 30.',
+    'Read top-level messages and media in order. After processing this page, pass ack_through as ack_control_id on the next poll. Drain more=true. When paused, poll with wait_seconds up to 30.',
   inputSchema: schema({ submit_token: id, ack_control_id: cursor, wait_seconds: wait }, ['submit_token']),
 };
 export const controlEvent = {
   name: 'local_task.control',
-  description:
-    'Optional wake-up for a running task. Notify its existing worker to check get_task_control. Never start a duplicate.',
+  description: controlHint,
   delivery: ['webhook'],
-  inputSchema: { type: 'object', properties: { channel: id }, additionalProperties: false },
+  inputSchema: {
+    type: 'object',
+    properties: { channel: { type: 'string', description: 'Omit or leave empty for all channels.' } },
+    additionalProperties: false,
+  },
   payloadSchema: {
     type: 'object',
     properties: {
       task_id: id,
       control_id: cursor,
+      control_hint: id,
       action: id,
       channel: { type: ['string', 'null'] },
       subagent_name: { type: ['string', 'null'] },
@@ -86,8 +91,12 @@ export const controlEvent = {
     required: ['task_id', 'control_id', 'action'],
   },
 };
-export const controlInstruction =
-  'Check task_control on tool replies and call get_task_control at milestones. Apply pending messages in order, read attached media, acknowledge the last id with ack_control_id via get_task_control or update_task_progress. When paused report a checkpoint and poll get_task_control(wait_seconds=25) until resumed. If your cached tool list lacks get_task_control, fetch get_local_task again with submit_token to read controls and media. After reading, use update_task_progress with note beginning ACK <ack_through> followed by a space and your status. Never start another worker for a control event.';
+export const controlInstruction = [
+  'Inspect task_control in tool replies. Call get_task_control(task_id, submit_token) at milestones, on local_task.control and before submission, even without notifications.',
+  'Poll results contain top-level messages, more, paused and ack_through. Process messages and media in order. Only then pass ack_through as ack_control_id to the next poll or update_task_progress. Never acknowledge a webhook control_id or latest_id directly. Drain more=true before continuing.',
+  'Honor steering before changes and acknowledge all controls before submitting. While paused report a checkpoint and poll with wait_seconds=25 until resumed. Never spawn on control.',
+  'For legacy clients, reread with get_local_task using submit_token or the original claim_id if supported. Without ack_control_id, begin the progress note with ACK <ack_through> followed by a space and status.',
+].join(' ');
 
 const buses = new WeakMap();
 const done = (t) => !t || ['completed', 'failed', 'cancelled'].includes(t.status);
@@ -358,6 +367,7 @@ export async function notifyControl(store, config, task, action, controlId) {
     subagent_name: task.subagentName,
     action,
     control_id: controlId,
+    control_hint: controlHint,
   };
   let delivered = 0;
   for (const subscription of targets) {
@@ -436,6 +446,7 @@ export async function localControl(store, config, action, args) {
     return {
       task_id: taskId,
       status: task.status,
+      cancellation: task.cancellation,
       subagent_name: task.subagentName,
       progress_note: task.progressNote,
       handoff: task.handoff,

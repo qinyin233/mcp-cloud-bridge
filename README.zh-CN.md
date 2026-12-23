@@ -9,9 +9,50 @@
 
 从本地 MCP 客户端向云端智能体派发任务，取回回复原文、文件改动和测试结果。桥接服务在本机运行，使用 Node.js 内置的 SQLite，无第三方 npm 依赖。
 
-[快速开始](#快速开始) · [升级指南](#升级到-v121) · [权限设置](#主代理如何授权) · [任务组](#任务组与自动验收) · [工具速查](#工具速查) · [安全说明](./SECURITY.md)
+[代理操作指南](#代理操作指南) · [快速开始](#快速开始) · [升级指南](#升级到-v122) · [权限设置](#主代理如何授权) · [任务组](#任务组与自动验收) · [工具速查](#工具速查) · [安全说明](./SECURITY.md)
 
-**[v1.2.1](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.2.1)** 支持主代理按自身权限授权，改进了任务领取重试、文件编辑和测试结果校验。从 v1.0.0 升级后，你还可以并行安排开发和审查，让原代理在验收失败时返工，再从隔离副本中选择要合并的文件。
+**[v1.2.2](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.2.2)** 支持按提供方和频道核对事件订阅，修复了旧令牌可能误领新任务的问题，并在取消任务后单独报告本机命令的停止状态。
+
+## 代理操作指南
+
+本地主代理负责派发、干预和验收。云端代理负责领取、执行和交卷。先确认任务是否仍在运行，再决定要不要派发新任务。每次派发或续接都要按主代理当前权限设置顶层 `caller_mode`。
+
+| 当前情况 | 本地主代理的动作 | 云端代理的动作 |
+|---|---|---|
+| 新任务或一组有依赖的任务 | 单个用 `bridge_dispatch`，多个用 `bridge_dispatch_group`，保存任务和组 ID | 只启动已获调度且领取成功的任务。不同会话可并行 |
+| 当前轮要改目标或补材料 | 改要求用 `bridge_steer`，追加文字或附件用 `bridge_message` | 原代理读取并确认指令，沿用本轮 ID 和令牌 |
+| 临时停工或恢复 | `bridge_pause` 可选 `stop_running: true`，再用 `bridge_resume` | 暂停时保存进度并轮询。恢复后检查哪些命令需要重新启动 |
+| 成员有成果或需要提醒同伴 | 共享成果用 `bridge_shared_publish`，定向提醒用 `bridge_send_message` | 发布记录不会唤醒同伴。定向消息只尝试唤醒已领取或运行中的成员，排队成员在领取时读消息 |
+| 等待或验收 | 单任务用 `bridge_result`，任务组用 `bridge_wait_any` 或 `bridge_wait_all`，再逐个取结果 | 仍有命令时等候或停止。收到 `repair: true` 时由原代理在本轮修复、重测并重新提交 |
+| 上一轮已结束，需要继续 | 用 `bridge_followup` 指定父任务或会话 | 按 `continuation` 复用或新建代理。即使复用，也换成本轮的新 ID、令牌和权限 |
+| 确定终止 | 单个用 `bridge_cancel`，整组用 `bridge_group_cancel` | 只中断仍绑定到被取消任务的工作者。不能仅凭代理名称中断 |
+
+### 三种事件如何配合
+
+云端先用 `events/list` 查看事件，再按提供方逐个调用 `events/subscribe`，三种事件使用相同的 `channel` 过滤条件。省略频道表示接收所有频道，避免与单频道订阅重叠。按每条订阅返回的 `refreshBefore` 提前续订。
+
+派发前用 `bridge_subscriptions` 检查目标 `provider` 和 `channel`，省略时使用默认提供方和无频道任务。查看 `coverage.events` 中每种事件的有效匹配数及 `coverage.guidance`，不要只看全局 `active_count`。旧版缺少 `coverage` 时，逐条核对 `subscriptions` 的 `principal`、`event_name`、`arguments.channel`、`active` 和 `refresh_before`。数量为零说明该事件无法通过当前订阅送达，多个匹配可能重复通知。
+
+- **`local_task.created`** 唤醒新任务或新一轮。按提供方和 `task_id` 去重。首次领取前保存私有随机 `claim_id`，网络重试沿用原值。已领取的重复通知交给原代理。缺少创建订阅时，先恢复订阅，再查 `bridge_status`。只有已准入、投递已结束且尚未领取的任务可以用 `bridge_redeliver` 补投创建通知。
+- **`local_task.control`** 提醒已有工作者读取指令。若早于创建通知到达，等领取时再读。即使没有该订阅或通知迟到，也要在阶段切换、写入前和交卷前调用 `get_task_control`。以返回的 `paused` 和有序消息为准，避免按通知到达顺序执行暂停或恢复。
+- **`local_task.cancelled`** 提醒云端停止对应轮次。记住已终止的任务 ID，忽略随后到达的旧通知。等待调度时取消、依赖失败或未领取过期可能没有回调。本地以状态和结果为准，没有独立的完成事件。
+
+**领取与重试**　首次传 `task_id` 和本轮私有 `claim_id`，重试沿用原键。已领取的活跃任务也可用本轮 `submit_token` 重读。不要同时传入两种凭据。旧客户端仍可只传任务 ID 首次领取。
+
+测试运行中，主代理先要求暂停，再补交一份附件，最后恢复。即使最先收到恢复提醒，云端也只需唤醒原工作者。调用 `get_task_control(task_id, submit_token)`，按序处理顶层 `messages` 和附件。普通工具回复中的同类字段位于 `task_control` 下。处理完一页后，把该页非空的 `ack_through` 作为 `ack_control_id` 传给下一次轮询或 `update_task_progress`，有 `more` 就继续。不要用通知中的 `control_id` 或 `latest_id` 代替实际处理进度。主代理通过 `bridge_progress` 检查 `acknowledged`，仅投递成功无法证明指令已处理。
+
+### 取消后何时能复用工作区？
+
+`status: cancelled` 表示桥接器已在 `cancellation.revoked_at` 撤销工作者权限。此前启动的本机命令可能仍在退出。查看取消回执中的 `cancellation.stop_state`，或用 `bridge_status` 复查。整组取消时，逐个检查成员。
+
+| `stop_state` | 下一步 |
+|---|---|
+| `no_commands` | 取消时没有运行中的登记命令。检查任务此前已修改的文件。 |
+| `stopping` | 等待并复查。等待接口可能在刚撤权时就返回。 |
+| `stopped` | 登记的命令均已关闭，终止进程树的请求成功。确认时间见 `commands_stopped_at`。 |
+| `unconfirmed` | 复查状态，核实本机进程后再复用目录。后续收到确认时，状态仍可更新。 |
+
+停止超过 5 秒或缺少确认记录时会显示 `unconfirmed`，包括无法核实的旧记录。`commands_targeted` 和旧字段 `killed_processes` 统计收到停止请求的命令数。云端代理是否已中断需要单独核实。
 
 ## 工作原理
 
@@ -33,18 +74,18 @@ flowchart LR
 
 使用 **Node.js 22.22.1 或更高版本**及 npm。完整测试还需要 Git，Windows 上另需 PowerShell 7（`pwsh`）。CI 在 Windows、Linux、macOS 上分别测试 Node.js 22.22.1 和 24。
 
-下载 [ZIP](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.1/mcp-cloud-bridge-1.2.1.zip) 或 [tar.gz](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.1/mcp-cloud-bridge-1.2.1.tar.gz)，计算文件摘要，与 [SHA256SUMS.txt](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.1/SHA256SUMS.txt) 中对应文件的值核对。
+下载 v1.2.2 [ZIP](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.2/mcp-cloud-bridge-1.2.2.zip) 或 [tar.gz](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.2/mcp-cloud-bridge-1.2.2.tar.gz)，计算文件摘要，与 [SHA256SUMS.txt](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.2/SHA256SUMS.txt) 中对应文件的值核对。
 
 | 平台 | 计算 SHA-256 |
 |---|---|
-| Windows PowerShell | `Get-FileHash .\mcp-cloud-bridge-1.2.1.zip -Algorithm SHA256` |
-| Linux | `sha256sum mcp-cloud-bridge-1.2.1.tar.gz` |
-| macOS | `shasum -a 256 mcp-cloud-bridge-1.2.1.tar.gz` |
+| Windows PowerShell | `Get-FileHash .\mcp-cloud-bridge-1.2.2.zip -Algorithm SHA256` |
+| Linux | `sha256sum mcp-cloud-bridge-1.2.2.tar.gz` |
+| macOS | `shasum -a 256 mcp-cloud-bridge-1.2.2.tar.gz` |
 
-解压后进入项目目录，直接运行 `npm test`，无需安装依赖或编译。也可以用 Git 获取同一版本。
+解压后进入项目目录，运行 `npm test`，无需安装依赖或编译。也可以用 Git 检出同一版本。
 
 ```sh
-git clone --branch v1.2.1 https://github.com/qinyin233/mcp-cloud-bridge.git
+git clone --branch v1.2.2 https://github.com/qinyin233/mcp-cloud-bridge.git
 cd mcp-cloud-bridge
 npm test
 ```
@@ -95,8 +136,8 @@ npm run check-auth
 
 ### 4. 派发第一个任务
 
-1. 将 `https://bridge.example.com/provider_a/<secret>/mcp` 换成自己的主机名和提供方密钥，添加到云端运行环境。按照[云端代理指令](./docs/cloud-agent-prompt.md)订阅 `local_task.created` 和 `local_task.cancelled`。可选订阅 `local_task.control`。
-2. 重新连接本地客户端，调用 `bridge_subscriptions`，确认目标提供方的任务创建订阅有效。
+1. 将 `https://bridge.example.com/provider_a/<secret>/mcp` 换成自己的主机名和提供方密钥，添加到云端运行环境。按照[云端代理指令](./docs/cloud-agent-prompt.md)分别订阅 `local_task.created`、`local_task.cancelled` 和 `local_task.control`。不支持控制事件时启用轮询。
+2. 重新连接本地客户端，用 `bridge_subscriptions` 按[事件指南](#三种事件如何配合)核对订阅。先确认目标提供方和频道能收到创建通知。
 3. 用下面的参数调用 `bridge_dispatch`。示例假设主代理为只读权限，不附带工作区。
 
 ```json
@@ -106,14 +147,15 @@ npm run check-auth
 }
 ```
 
-将返回的 `task_id` 和 `wait_seconds: 60` 传给 `bridge_result`。若仍在等待，可继续查询。成功时应看到 `status: completed`、`policy_ok: true`，且 `raw_result` 包含 `BRIDGE_OK`。本例没有设置验收条件，所以 `verification_ok` 为 `null`。投递失败时先用 `bridge_status` 查看原因，确认订阅有效后再用 `bridge_redeliver` 重投。
+将返回的 `task_id` 和 `wait_seconds: 60` 传给 `bridge_result`。若仍在等待，可继续查询。成功时应看到 `status: completed`、`policy_ok: true`，且 `raw_result` 包含 `BRIDGE_OK`。本例没有设置验收条件，所以 `verification_ok` 为 `null`。投递失败时先用 `bridge_status` 查看原因，恢复订阅后仅对已准入且仍未领取的任务重投。
 
-## 升级到 v1.2.1
+## 升级到 v1.2.2
 
 1. 先完成正在执行的任务。停止旧实例前核对可执行文件、入口脚本、启动时间和端口。新版脚本需要实例记录才能停止存活进程。停服后备份 `config.json`、`data/`、自定义出口列表、证书和隧道配置。
 2. 解压到新目录，迁移原配置和数据。使用外置数据库或保留了工作区副本时，一并确认其路径。对照[配置示例](./config.example.json)检查设置。保留原有提供方名称和密钥，以便继续匹配原路由和订阅。新示例中的名称仅用作占位。空的 `allowedWorkspaceRoots` 仅允许无工作区任务。
 3. 运行 `npm run check-auth`，如有待处理项，审阅后再用 `npm run setup-auth` 应用。按原方式重启，刷新两端 MCP 工具列表，更新[主代理指令](./skills/cloud-subagent-bridge/SKILL.md)和[云端代理指令](./docs/cloud-agent-prompt.md)。
-4. 确认本地有 `bridge_dispatch_group`，云端有 `shared_publish`、`shared_read`、`shared_list` 和 `send_message`。派发前检查订阅状态。原有创建和取消订阅在有效期内可以继续使用。
+4. 用计划使用的提供方和频道调用 `bridge_subscriptions`，检查 `coverage.events`，确保每种事件恰好匹配一条订阅。保留有效订阅，补齐缺失项。确认工作者每次调用 `get_local_task` 只传一种凭据。
+5. [派发测试任务](#4-派发第一个任务)并核对结果。没有停止回执的旧取消记录会显示 `unconfirmed`。
 
 ## 主代理如何授权
 
@@ -161,7 +203,7 @@ npm run check-auth
 
 - 每组 1–64 个成员，共用一个提供方，各有独立会话。每个成员都需要 `prompt` 和组内唯一的 `key`。`depends_on` 引用同组成员的键，未知键或循环依赖会拒绝整组。前置任务失败、取消、策略检查未通过或配置的验收未通过时，后续依赖任务会被取消。依赖只控制启动顺序，隔离副本之间不会自动同步文件。
 - `maxConcurrentTasks` 默认每个提供方 6 个名额，`providers.<name>.maxConcurrentTasks` 可单独覆盖。组内 `max_parallel` 默认 64，两项范围均为 1–64。单任务与任务组共用名额。超出并发上限或写入范围重叠时，任务在 SQLite 排队。文件工具可用互不重叠的 `write_subdir`，允许执行命令的任务按整个工作区计算写入范围。
-- 保存 `group_id`，用 `bridge_group_status` 查看 `tasks`、`queue_state` 和 `queue_reason`。`bridge_wait_any` / `bridge_wait_all` 接受 `group_id` 或 `task_ids`，默认等待 30 秒，最长 60 秒。下一轮可用 `exclude_task_ids` 排除已处理的任务。超时后检查 `pending_task_ids`。用 `bridge_result` 取单个成员原文，`bridge_group_cancel` 只取消未结束的成员。若已获名额但通知失败，该任务仍占用名额，检查订阅后用 `bridge_redeliver` 重投或取消任务。
+- 保存 `group_id`，用 `bridge_group_status` 查看 `tasks`、`queue_state` 和 `queue_reason`。`bridge_wait_any` / `bridge_wait_all` 接受 `group_id` 或 `task_ids`，默认等待 30 秒，最长 60 秒。下一轮可用 `exclude_task_ids` 排除已处理的任务。超时后检查 `pending_task_ids`。用 `bridge_result` 取单个成员原文，`bridge_group_cancel` 只取消未结束的成员。若已获名额但通知失败，该任务仍占用名额，检查订阅和领取状态。投递结束且仍未领取时可用 `bridge_redeliver` 重投，也可取消任务。
 
 ### 组内共享
 
@@ -194,9 +236,9 @@ npm run check-auth
 | 后台命令 | 用 `workspace_exec_start` 启动作业，重试时沿用相同参数和 `idempotency_key`。按 `job_id` 查询状态，分别读取标准输出和标准错误。 | 作业和重试记录仅在本次任务及当前桥接进程中有效。日志缓冲区有容量上限，标准输入使用管道，不支持交互式终端。 |
 | 多文件审阅与编辑 | `workspace_read_files` 一次可读最多 16 段。用 `workspace_diff` 预览，再给 `workspace_apply_patch` 传入相同改动和每个文件的 `expected_sha256`。 | 符号及引用按文本匹配。诊断仅检查 JSON 语法和合并冲突标记。补丁会校验版本，写入失败时尝试回滚，进程崩溃时可能只写入部分文件。 |
 
-更新[云端代理指令](./docs/cloud-agent-prompt.md)，让代理处理组内消息和返工要求。可选的 `local_task.control` 事件会提醒现有代理读取新指令。未订阅该事件时，代理仍可轮询 `get_task_control`。
+云端处理流程见[云端代理指令](./docs/cloud-agent-prompt.md)。请在写入或启动新命令前处理并确认 `steer`，交卷前处理并确认全部待办。
 
-控制操作可传 `idempotency_key` 对重试去重。旧工具列表缺少回执字段时，用 `get_local_task` 携带 `submit_token` 或原 `claim_id` 检查 `task_control` 和附件，处理完后发送进度消息。将 `note` 写成 `ACK 8 已理解`，其中 8 替换为本轮已处理的 `ack_through`。
+控制操作重试时沿用相同的 `idempotency_key` 和请求内容。旧客户端缺少 `ack_control_id` 时，先读取指令和附件，再用 `update_task_progress` 发送 `note`，格式为 `ACK 8 已理解`，其中 8 换为本次已处理的 `ack_through`。若还缺少 `get_task_control`，可用原 `claim_id` 或已获 `submit_token` 重读 `get_local_task`。两者都不能传时请刷新云端工具列表。
 
 查询进度时，把 `bridge_progress` 返回的 `next_id` 作为下次的 `after_id`，单次最长等待 30 秒。工作区暂停期间仍可查看和停止后台作业。
 
@@ -224,7 +266,7 @@ npm run check-auth
 
 ## 任务领取和维护
 
-- 同一个任务只由一个工作者领取。首次调用 `get_local_task` 可附带新生成的私有随机 `claim_id`（16–128 位字母、数字、下划线或连字符）。网络重试沿用它，成功后可改用本任务的 `submit_token` 重读。重复通知交给原工作者。旧客户端首次可只传任务 ID，丢失响应且没有重试标识时须由本地端取消后重新派发。
+- 同一个任务只由一个工作者领取。首次调用 `get_local_task` 时应携带新生成的私有随机 `claim_id`（16–128 位字母、数字、下划线或连字符）。网络重试沿用它，成功后可改用本任务的 `submit_token` 重读。重复通知交给原工作者。旧客户端首次可只传任务 ID，丢失响应且没有重试标识时须由本地端取消后重新派发。
 - 已获名额但尚未领取的任务，在投递尝试结束后默认可领取 1800 秒。通过 `claim_deadline` 查看截止时间。仅在未领取时用 `bridge_redeliver` 重新投递并续期。暂停时不回收，恢复时重新计时，检查间隔最多 30 秒。过期取消任务并释放名额，已领取和正在执行的任务不受影响。`unclaimedTaskTimeoutSeconds` 可设 1–604800 秒，设 0 关闭。
 - 文本编辑要求 UTF-8，任务创建的文件被其他操作改写后拒绝删除。旧历史没有文件版本凭据，不能据此删除。路径附件在派发后变更时，请确认新版再重新派发。长行用搜索结果的 `byteOffset` 配合 `start_byte` 定位，后续沿用 `nextStartLine` 与 `nextStartByte`。
 - `npm run history -- --days 90` 只预览数据库占用和可清理记录数。备份后显式追加 `--apply` 才会删除到期历史、旧审计事件和过期订阅。仍活跃或近期使用的关联会话、分支、任务组、未清理副本均保留。不会自动清理数据库。IP 限流表与认证失败表各自默认最多记录 8192 个地址，可调整 `security.maxTrackedIps`。

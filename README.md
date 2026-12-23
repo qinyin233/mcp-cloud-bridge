@@ -9,9 +9,50 @@
 
 Delegate work from a local MCP client to a cloud agent and collect its original reply, file changes and test results. The bridge runs on your machine using Node.js and SQLite, with no third-party npm dependencies.
 
-[Quick start](#quick-start) · [Upgrade](#upgrading-to-v121) · [Permissions](#delegating-permissions) · [Task groups](#task-groups-and-acceptance) · [Tools](#mcp-tool-reference) · [Security](./SECURITY.md)
+[Agent guide](#agent-guide) · [Quick start](#quick-start) · [Upgrade](#upgrading-to-v122) · [Permissions](#delegating-permissions) · [Task groups](#task-groups-and-acceptance) · [Tools](#mcp-tool-reference) · [Security](./SECURITY.md)
 
-**[v1.2.1](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.2.1)** adds permission delegation, retryable task claims and stronger checks for edits and test results. Coming from v1.0.0? You can now run a build and a review in parallel, ask a worker to repair a failed check, and inspect an isolated copy before merging selected files.
+**[v1.2.2](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.2.2)** checks event coverage per provider and channel, prevents a stale token from claiming a new task, and reports when local commands have stopped after cancellation.
+
+## Agent guide
+
+The local agent dispatches work, guides it and checks the result. The cloud worker claims, runs and submits it. Check whether a turn is still active before creating another. Set top-level `caller_mode` from the local agent's current permissions on each dispatch, group and followup.
+
+| Situation | Local agent | Cloud worker |
+|---|---|---|
+| New work or dependent tasks | Use `bridge_dispatch` or `bridge_dispatch_group`. Save task and group IDs. | Start only admitted tasks you successfully claim. Different sessions can run in parallel. |
+| Change requirements or add context mid-turn | Use `bridge_steer` for new requirements or `bridge_message` for text and attachments. | Read and acknowledge the update on the same worker with the current ID and token. |
+| Suspend or resume | Use `bridge_pause` with optional `stop_running: true`, then `bridge_resume`. | Save progress and poll while paused. Check which commands need restarting after resume. |
+| Share findings or alert a peer | Use `bridge_shared_publish` for a record or `bridge_send_message` for a specific member. | Publishing sends no wake-up. A direct message can wake a claimed or running member. Other recipients read it at claim. |
+| Wait or verify | Use `bridge_result` for one task. For groups, use `bridge_wait_any` or `bridge_wait_all`, then fetch individual results. | Wait for or stop outstanding commands. On `repair: true`, fix, retest and resubmit in the same turn. |
+| Continue a finished turn | Use `bridge_followup` with a parent task or session. | Follow `continuation` to reuse or replace the worker. Even a reused worker must switch to the new task ID, token and permissions. |
+| Terminate work | Use `bridge_cancel` or `bridge_group_cancel`. | Interrupt only a worker still assigned to the cancelled task. A matching name alone is insufficient. |
+
+### Routing three events
+
+On the cloud side, discover events via `events/list`. Use a separate `events/subscribe` call per event for the same provider and `channel` filter. Omitting the channel matches all channels. Avoid overlapping subscriptions. Renew each before its `refreshBefore`.
+
+Before dispatch, call `bridge_subscriptions` for the intended `provider` and `channel`. Omitting both checks the default provider for a task without a channel. Read the effective count for each event in `coverage.events` and follow `coverage.guidance`. The global `active_count` can include unrelated subscriptions. On versions without `coverage`, check `principal`, `event_name`, `arguments.channel`, `active` and `refresh_before` on each entry in `subscriptions`. Zero matches means no wake-up for that event. Multiple matches can duplicate notifications.
+
+- **`local_task.created`** wakes a new task or turn. Deduplicate by provider and `task_id`. Save a private random `claim_id` before claiming and reuse it on network retries. Route duplicates to the existing worker. If the creation subscription is missing, restore it and check `bridge_status`. Use `bridge_redeliver` only for an admitted, unclaimed task once delivery has finished. It retries creation only.
+- **`local_task.control`** prompts the existing worker to fetch updates. If it arrives before creation, read updates at claim. Even when notifications are missing or delayed, poll `get_task_control` at milestones, before writes and before submission. Follow the returned `paused` state and ordered messages. Pause and resume notifications can arrive out of order.
+- **`local_task.cancelled`** asks the cloud to stop the matching turn. Remember closed task IDs and ignore late notifications. Cancellation before admission, dependency failure and claim expiry can pass without a callback. Check the local status and result. There is no separate completion event.
+
+**Claim retries.** Start with `get_local_task(task_id, claim_id)` and reuse the same private key on retries. Once claimed, an active task also accepts `get_local_task(task_id, submit_token)` for rereads. Never send both credentials together. Older clients can still claim once with only the task ID.
+
+During a test run the local agent pauses work, adds an attachment and resumes. Even if the resume notification arrives first, wake only the original worker. Call `get_task_control(task_id, submit_token)` and process its top-level `messages` and attached media in order. Other tools can return the same fields under `task_control`. After processing a page, pass its non-null `ack_through` as `ack_control_id` on the next poll or `update_task_progress`. Continue while `more` is true. Never substitute the notification's `control_id` or `latest_id`. The local agent checks `acknowledged` in `bridge_progress`. Webhook delivery alone does not confirm processing.
+
+### When can I reuse a cancelled task’s workspace?
+
+`status: cancelled` means the bridge revoked the worker’s access at `cancellation.revoked_at`. A command already running on the host may still be exiting. Check `cancellation.stop_state` in the cancellation response or call `bridge_status`. For a group, check each member.
+
+| `stop_state` | What to do |
+|---|---|
+| `no_commands` | No tracked commands were running. Review any files the task already changed. |
+| `stopping` | Wait and check again. A wait call can return as soon as access is revoked. |
+| `stopped` | The tracked commands closed and the process tree termination requests succeeded. See `commands_stopped_at` for the confirmation time. |
+| `unconfirmed` | Check again and verify local processes before reusing the workspace. A late confirmation can still arrive. |
+
+The bridge reports `unconfirmed` if shutdown takes longer than five seconds or confirmation is unavailable, including for older records. `commands_targeted` and the legacy `killed_processes` count commands targeted for termination. Verify cloud interruption separately.
 
 ## How it works
 
@@ -33,18 +74,18 @@ flowchart LR
 
 Use Node.js **22.22.1 or later** with npm. The full test suite also needs Git and, on Windows, PowerShell 7 (`pwsh`). CI runs on Windows, Linux and macOS with Node.js 22.22.1 and 24.
 
-Download the [ZIP](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.1/mcp-cloud-bridge-1.2.1.zip) or [tar.gz](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.1/mcp-cloud-bridge-1.2.1.tar.gz) and compare the digest with [SHA256SUMS.txt](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.1/SHA256SUMS.txt).
+Download the v1.2.2 [ZIP](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.2/mcp-cloud-bridge-1.2.2.zip) or [tar.gz](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.2/mcp-cloud-bridge-1.2.2.tar.gz) and compare the digest with [SHA256SUMS.txt](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.2.2/SHA256SUMS.txt).
 
 | Platform | Calculate the SHA-256 digest |
 |---|---|
-| Windows PowerShell | `Get-FileHash .\mcp-cloud-bridge-1.2.1.zip -Algorithm SHA256` |
-| Linux | `sha256sum mcp-cloud-bridge-1.2.1.tar.gz` |
-| macOS | `shasum -a 256 mcp-cloud-bridge-1.2.1.tar.gz` |
+| Windows PowerShell | `Get-FileHash .\mcp-cloud-bridge-1.2.2.zip -Algorithm SHA256` |
+| Linux | `sha256sum mcp-cloud-bridge-1.2.2.tar.gz` |
+| macOS | `shasum -a 256 mcp-cloud-bridge-1.2.2.tar.gz` |
 
-Extract the archive and run `npm test` from the extracted directory. No install or build step is required. To work from Git instead, run the following commands.
+Extract the archive and run `npm test` from the project directory. The package needs no dependency installation or build step. To use Git instead, check out the same release tag.
 
 ```sh
-git clone --branch v1.2.1 https://github.com/qinyin233/mcp-cloud-bridge.git
+git clone --branch v1.2.2 https://github.com/qinyin233/mcp-cloud-bridge.git
 cd mcp-cloud-bridge
 npm test
 ```
@@ -95,8 +136,8 @@ npm run check-auth
 
 ### 4. Send a first task
 
-1. Register `https://bridge.example.com/provider_a/<secret>/mcp` with the cloud runtime using your hostname and provider secret. Follow the [cloud agent instructions](./docs/cloud-agent-prompt.md) to subscribe to `local_task.created` and `local_task.cancelled`. The `local_task.control` event is optional.
-2. Reconnect your local client. Call `bridge_subscriptions` and check for an active creation subscription for your provider.
+1. Register `https://bridge.example.com/provider_a/<secret>/mcp` with the cloud runtime using your hostname and provider secret. Follow the [cloud agent instructions](./docs/cloud-agent-prompt.md) to subscribe separately to `local_task.created`, `local_task.cancelled` and `local_task.control`. Use polling if the runtime lacks control notifications.
+2. Reconnect the local client. Use `bridge_subscriptions` as described in the [event guide](#routing-three-events). Confirm the provider and channel can receive a creation notification.
 3. Call `bridge_dispatch` with the arguments below. This example assumes a read-only caller and sends no workspace.
 
 ```json
@@ -106,14 +147,15 @@ npm run check-auth
 }
 ```
 
-Pass the returned `task_id` and `wait_seconds: 60` to `bridge_result`. Repeat while pending. Look for `status: completed`, `policy_ok: true` and `BRIDGE_OK` in `raw_result`. Expect `verification_ok: null` because this task has no acceptance criteria. If delivery fails, check `bridge_status` and the subscription before retrying with `bridge_redeliver`.
+Pass the returned `task_id` and `wait_seconds: 60` to `bridge_result`. Repeat while pending. Look for `status: completed`, `policy_ok: true` and `BRIDGE_OK` in `raw_result`. Expect `verification_ok: null` because this task has no acceptance criteria. If delivery fails, check `bridge_status` and restore the subscription. Retry only if the task was admitted and remains unclaimed.
 
-## Upgrading to v1.2.1
+## Upgrading to v1.2.2
 
 1. Finish active work. Verify the old process by its executable, entry point, start time and ports before stopping it. The new scripts require an instance record to stop a live process. Back up `config.json`, `data/`, custom egress lists, certificates and tunnel settings with the services stopped.
 2. Extract into a fresh directory. Carry over your settings and state, including any external database or retained workspace copies. Compare your configuration with the [example](./config.example.json). Keep existing provider names and secrets so routes and subscriptions still match. The new sample names are placeholders. An empty `allowedWorkspaceRoots` permits only tasks without workspaces.
 3. Run `npm run check-auth`. Review any pending changes before using `npm run setup-auth`. Restart with your usual launcher and refresh both MCP tool lists. Update the [local delegation instructions](./skills/cloud-subagent-bridge/SKILL.md) and [remote worker prompt](./docs/cloud-agent-prompt.md).
-4. Check for `bridge_dispatch_group` locally and `shared_publish`, `shared_read`, `shared_list` and `send_message` remotely. Verify active subscriptions before sending work. Existing unexpired creation and cancellation subscriptions remain usable.
+4. Run `bridge_subscriptions` with the provider and channel you plan to use. Check `coverage.events` for one matching subscription per event. Keep valid subscriptions and add any missing ones. Check that the worker sends only one credential per call to `get_local_task`.
+5. [Send a test task](#4-send-a-first-task) and verify the result. Older cancellations without a shutdown receipt show `unconfirmed`.
 
 ## Delegating permissions
 
@@ -161,7 +203,7 @@ This `bridge_dispatch_group` example assumes an unrestricted main agent and an a
 
 - Each group has one provider and 1–64 members. Each member gets an independent session and needs a unique `key` and a `prompt`. `depends_on` references keys within the group. The bridge rejects unknown dependencies and cycles before dispatch. A failed or cancelled prerequisite cancels dependent work, as does failure of a policy or configured acceptance check. Dependencies control admission. Files in isolated copies stay separate.
 - `maxConcurrentTasks` defaults to 6 per provider. Override it with `providers.<name>.maxConcurrentTasks`. A group also has a `max_parallel` limit of 64 by default. Both accept 1–64. Single tasks and groups share capacity. SQLite queues work when capacity runs out or write scopes overlap. Separate `write_subdir` values let file-only writers run concurrently. Execution reserves the entire workspace.
-- Keep `group_id`. Call `bridge_group_status` to inspect `tasks`, `queue_state` and `queue_reason`. Use `bridge_wait_any` or `bridge_wait_all` with either `group_id` or `task_ids`. Waits default to 30 seconds and allow up to 60. Inspect `pending_task_ids` on timeout and use `exclude_task_ids` for results already handled. Retrieve individual outputs with `bridge_result`. `bridge_group_cancel` preserves finished work. An admitted task still occupies capacity after failed delivery. Check subscriptions, then use `bridge_redeliver` or cancel the task.
+- Keep `group_id`. Call `bridge_group_status` to inspect `tasks`, `queue_state` and `queue_reason`. Use `bridge_wait_any` or `bridge_wait_all` with either `group_id` or `task_ids`. Waits default to 30 seconds and allow up to 60. Inspect `pending_task_ids` on timeout and use `exclude_task_ids` for results already handled. Retrieve individual outputs with `bridge_result`. `bridge_group_cancel` preserves finished work. An admitted task still occupies capacity after failed delivery. Check subscriptions and claim status. Once delivery finishes, use `bridge_redeliver` if still unclaimed, or cancel the task.
 
 ### Exchange notes within a group
 
@@ -194,7 +236,7 @@ On `repair: true` the same worker fixes the problem, reruns checks and resubmits
 | Run background jobs | Call `workspace_exec_start` with a stable `idempotency_key` and identical arguments on retry. Poll by `job_id` and read stdout and stderr with separate cursors. | Jobs and retry keys last only within the task and bridge process. Output buffers are bounded. Input uses a pipe without a PTY. |
 | Review and edit multiple files | Read up to 16 ranges with `workspace_read_files`. Preview edits with `workspace_diff`, then pass the same edits and `expected_sha256` values to `workspace_apply_patch`. | Symbol and reference lookup is lexical. Diagnostics check JSON and conflict markers only. Writes detect stale versions and attempt rollback on failure. A crash can leave partial changes. |
 
-Update the [remote agent instructions](./docs/cloud-agent-prompt.md) so workers can handle group messages and repair requests. The optional `local_task.control` event prompts the existing worker to check for updates. Workers can also poll `get_task_control` without subscribing to that event.
+Follow the [remote agent instructions](./docs/cloud-agent-prompt.md). Process and acknowledge steering before edits or new commands. Clear all pending controls before submission.
 
 ## Multi-Provider Configuration
 
@@ -243,15 +285,15 @@ An empty `allowedWebhookHosts` blocks subscriptions and delivery. Each provider 
 | `bridge_steer`, `bridge_message` | Change direction or supplement an active turn without dispatching another task |
 | `bridge_pause`, `bridge_resume` | Pause and restore workspace access with unchanged permissions. Monitoring and stopping jobs remain available |
 | `bridge_progress` | Read the timeline. Pass `next_id` as the next `after_id` and optionally wait up to 30 seconds |
-| `bridge_cancel` | Atomically cancel a task, revoke permissions, kill running local process trees, and push `local_task.cancelled` |
+| `bridge_cancel` | Revoke access, request local command shutdown and attempt a `local_task.cancelled` notification. Check `cancellation.stop_state`. |
 | `bridge_status` | Inspect task state, progress heartbeat, webhook deliveries, writes, and commands |
 | `bridge_result` | Long-poll (`wait_seconds` up to 60s) and fetch verbatim `raw_result` + write/command audit trail |
 | `bridge_list_tasks` | List recent tasks filtered by status/limit |
-| `bridge_subscriptions` | Inspect active MCP Event subscriptions, expiration (`refresh_before`), and last delivery status |
+| `bridge_subscriptions` | Check `coverage.events` for a provider and channel, subscription expiry (`refresh_before`) and last delivery status |
 | `bridge_redeliver` | Retry an admitted, unclaimed task once the prior delivery has finished |
 | `bridge_audit_log` | Inspect workspace writes, executed commands, and blocked security events |
 
-Control operations accept an optional `idempotency_key` for retries. If a cached tool list lacks the acknowledgement field, read `task_control` and media via `get_local_task` using the original `claim_id` or the issued `submit_token`. After processing, send a progress note starting with `ACK 8 ` followed by the status. Replace 8 with the returned `ack_through`.
+For control retries, repeat the same `idempotency_key` and request. If `ack_control_id` is missing, process the messages and media first, then send an `update_task_progress` note starting with `ACK 8 ` followed by your status. Replace 8 with the processed `ack_through`. If `get_task_control` is also missing, reread `get_local_task` with the original `claim_id` or issued `submit_token`. Refresh the cloud tool list if neither field is available.
 
 ### Remote agent tools (`127.0.0.1:18766/<provider>/<secret>/mcp`)
 

@@ -231,14 +231,18 @@ test('patch enforces write permissions, subdirectory, sensitive-file rules and t
 function makeWorker(f, subject = f.task) {
   f.config.enabledProviders = new Set([subject.provider]);
   const rpc = createHandler({ store: f.store, config: f.config });
+  const auth = { task_id: subject.taskId };
+  const claimId = crypto.randomUUID();
   return async (name, args = {}) => {
-    const auth = { task_id: subject.taskId, submit_token: subject.submitToken };
+    const credentials = name === 'get_local_task' && !auth.submit_token
+      ? { task_id: auth.task_id, claim_id: claimId } : auth;
     const r = await rpc({
-      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { ...auth, ...args } },
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { ...credentials, ...args } },
     }, { provider: subject.provider });
     assert.equal(r.error, undefined);
     const data = JSON.parse(r.result.content[0].text);
     if (r.result.isError) throw Error(data.error);
+    if (name === 'get_local_task') auth.submit_token = data.submit_token;
     return { ...data, blocks: r.result.content.length };
   };
 }
