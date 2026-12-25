@@ -1,6 +1,6 @@
 # Dot Bridge MCP
 
-**English** | [简体中文](./README.zh-CN.md) · [Quick start](#quick-start) · [First task](#5-bind-dot-and-send-a-first-task) · [Quiet waiting](#quiet-waiting) · [Choose a model](#choose-a-model-and-reasoning-effort) · [Agent guide](#agent-guide) · [Local skill](./skills/dot-subagents/SKILL.md) · [Cloud subscription prompt](./docs/cloud-agent-prompt.md) · [Security](./SECURITY.md)
+**English** | [简体中文](./README.zh-CN.md) · [Download v1.6.0](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.6.0) · [Quick start](#quick-start) · [First task](#5-bind-dot-and-send-a-first-task) · [Quiet waiting](#quiet-waiting) · [Choose a model](#choose-a-model-and-reasoning-effort) · [Agent guide](#agent-guide) · [Local skill](./skills/dot-subagents/SKILL.md) · [Cloud subscription prompt](./docs/cloud-agent-prompt.md) · [Security](./SECURITY.md)
 
 Delegate tasks from Codex or another local MCP client to native **ChatGPT Dot** subagents. For each task, choose a model and reasoning effort, limit workspace access, track progress and review the result. You can also run a group of tasks in parallel and follow up with the same subagent.
 
@@ -27,19 +27,47 @@ flowchart LR
 
 ## Quick start
 
-### 1. Test a clean copy
+### 1. Download and verify v1.6.0
 
-Dot Bridge MCP runs on Windows, Linux and macOS with **Node.js 22.22.1 or later**, npm and Git. Windows also requires PowerShell 7 (`pwsh`). The bridge uses the SQLite module built into Node.js and has no third-party npm dependencies. Run the commands below in a private directory. Check that the package name is `dot-bridge-mcp` and the version is `1.6.0`.
+Use **Node.js 22.22.1 or later**, npm and Git. Windows also requires PowerShell 7 (`pwsh`). The bridge uses the SQLite module built into Node.js. You can run it without compiling code or installing third-party npm dependencies.
 
-**Use the `main` branch for quiet waiting.** Follow the commands below and update any installed copy of the [local agent skill](./skills/dot-subagents/SKILL.md).
+**Download one archive** and [SHA256SUMS.txt](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.0/SHA256SUMS.txt) from the [v1.6.0 release](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.6.0). Save them in a private directory. Both packages include the [agent skill](./skills/dot-subagents/SKILL.md) and [background helper](./scripts/wait-task.mjs) for [quiet waiting](#quiet-waiting).
+
+| Platform | Download | Check SHA-256 |
+|---|---|---|
+| Windows | [dot-bridge-mcp-1.6.0.zip](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.0/dot-bridge-mcp-1.6.0.zip) | `Get-FileHash -Algorithm SHA256 ./dot-bridge-mcp-1.6.0.zip` |
+| macOS | [dot-bridge-mcp-1.6.0.tar.gz](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.0/dot-bridge-mcp-1.6.0.tar.gz) | `shasum -a 256 dot-bridge-mcp-1.6.0.tar.gz` |
+| Linux | [dot-bridge-mcp-1.6.0.tar.gz](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.0/dot-bridge-mcp-1.6.0.tar.gz) | `sha256sum dot-bridge-mcp-1.6.0.tar.gz` |
+
+Compare the hash with the line for that filename in `SHA256SUMS.txt`, ignoring letter case. The checksums cover only the two named assets. GitHub generates its **Source code** archives separately. If the hash matches, run the extraction command for your operating system from the download directory.
+
+```powershell
+# Windows
+Expand-Archive -LiteralPath ./dot-bridge-mcp-1.6.0.zip -DestinationPath .
+```
 
 ```sh
-git clone --branch main https://github.com/qinyin233/mcp-cloud-bridge.git dot-bridge-mcp
-cd dot-bridge-mcp
+# macOS / Linux
+tar -xzf dot-bridge-mcp-1.6.0.tar.gz
+```
+
+**Git alternative.** Skip the download and extraction steps if you clone the release tag.
+
+```sh
+git clone --branch v1.6.0 --depth 1 https://github.com/qinyin233/mcp-cloud-bridge.git dot-bridge-mcp-1.6.0
+```
+
+**Verify your installation.** Both methods create the same project directory. Run the following from its parent directory. Expect `dot-bridge-mcp`, version `1.6.0`, a passing test suite and the helper’s usage text.
+
+```sh
+cd dot-bridge-mcp-1.6.0
 node --version
 npm pkg get name version
 npm test
+node scripts/wait-task.mjs --help
 ```
+
+Run the remaining commands from this project directory. Keep it outside workspaces that a subagent can modify. If you already use the bridge, keep your private configuration, database and tunnel files separate from the download. Update any installed copy of `skills/dot-subagents/` and reload the client.
 
 For cloud use, you also need a dedicated hostname in a Cloudflare zone you manage, `cloudflared` and a Dot account with MCP Events, signed HTTPS callbacks and native subagents. Choose a [model and reasoning effort](#choose-a-model-and-reasoning-effort) available in your Dot runtime. A remote MCP connection alone does not establish event support.
 

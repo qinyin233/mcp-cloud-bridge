@@ -1,6 +1,6 @@
 # Dot Bridge MCP
 
-[English](./README.md) | **简体中文** · [快速开始](#快速开始) · [首个任务](#5-绑定-dot-并派发首个任务) · [静默等待](#静默等待) · [选择模型](#指定模型和推理强度) · [代理操作指南](#代理操作指南) · [主代理技能](./skills/dot-subagents/SKILL.md) · [云端订阅提示](./docs/cloud-agent-prompt.md) · [安全说明](./SECURITY.md)
+[English](./README.md) | **简体中文** · [下载 v1.6.0](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.6.0) · [快速开始](#快速开始) · [首个任务](#5-绑定-dot-并派发首个任务) · [静默等待](#静默等待) · [选择模型](#指定模型和推理强度) · [代理操作指南](#代理操作指南) · [主代理技能](./skills/dot-subagents/SKILL.md) · [云端订阅提示](./docs/cloud-agent-prompt.md) · [安全说明](./SECURITY.md)
 
 通过本机 Codex 或其他 MCP 客户端，把任务交给 **ChatGPT Dot** 的原生子代理执行。你可以为每个任务指定模型和推理强度，限定工作区权限，再查看进度和验收结果。你还可以并行派发多个任务，或让同一个子代理继续下一轮。
 
@@ -27,19 +27,47 @@ flowchart LR
 
 ## 快速开始
 
-### 1. 在新目录测试源码
+### 1. 下载并校验 v1.6.0
 
-Dot Bridge MCP 支持 Windows、Linux 和 macOS。请准备 **Node.js 22.22.1 或更高版本**、npm 和 Git。Windows 还需要 PowerShell 7（`pwsh`）。桥接服务使用 Node.js 内置的 SQLite，无第三方 npm 依赖。在只有自己可访问的目录下运行以下命令，确认输出的包名为 `dot-bridge-mcp`，版本为 `1.6.0`。
+请准备 **Node.js 22.22.1 或更高版本**、npm 和 Git。Windows 还需要 PowerShell 7（`pwsh`）。桥接服务使用 Node.js 内置的 SQLite，无需编译或安装第三方 npm 依赖。
 
-**使用静默等待时，请从 `main` 获取源码**，按下方命令安装，并更新客户端的[主代理技能](./skills/dot-subagents/SKILL.md)副本。
+从 [v1.6.0 发布页](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.6.0) **选择一个压缩包**，连同 [SHA256SUMS.txt](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.0/SHA256SUMS.txt) 保存到只有自己可访问的目录。两个包都包含[主代理技能](./skills/dot-subagents/SKILL.md)和[后台等待脚本](./scripts/wait-task.mjs)，支持[静默等待](#静默等待)。
+
+| 系统 | 下载 | 计算 SHA-256 |
+|---|---|---|
+| Windows | [dot-bridge-mcp-1.6.0.zip](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.0/dot-bridge-mcp-1.6.0.zip) | `Get-FileHash -Algorithm SHA256 ./dot-bridge-mcp-1.6.0.zip` |
+| macOS | [dot-bridge-mcp-1.6.0.tar.gz](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.0/dot-bridge-mcp-1.6.0.tar.gz) | `shasum -a 256 dot-bridge-mcp-1.6.0.tar.gz` |
+| Linux | [dot-bridge-mcp-1.6.0.tar.gz](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.0/dot-bridge-mcp-1.6.0.tar.gz) | `sha256sum dot-bridge-mcp-1.6.0.tar.gz` |
+
+将输出与 `SHA256SUMS.txt` 中对应文件名的校验值逐位比对，字母大小写可忽略。校验清单仅覆盖表中的两个发布包。GitHub 自动生成的 **Source code** 压缩包另行打包。确认校验值一致后，在下载目录中运行对应系统的解压命令。
+
+```powershell
+# Windows
+Expand-Archive -LiteralPath ./dot-bridge-mcp-1.6.0.zip -DestinationPath .
+```
 
 ```sh
-git clone --branch main https://github.com/qinyin233/mcp-cloud-bridge.git dot-bridge-mcp
-cd dot-bridge-mcp
+# macOS / Linux
+tar -xzf dot-bridge-mcp-1.6.0.tar.gz
+```
+
+**也可以使用 Git。** 选择这种方式时，跳过上面的下载和解压步骤，直接克隆发布标签。
+
+```sh
+git clone --branch v1.6.0 --depth 1 https://github.com/qinyin233/mcp-cloud-bridge.git dot-bridge-mcp-1.6.0
+```
+
+**验证安装。** 两种方式生成的项目目录相同。请从该目录的上一级开始执行以下命令。预期包名为 `dot-bridge-mcp`，版本为 `1.6.0`，测试通过，最后显示后台等待脚本的帮助信息。
+
+```sh
+cd dot-bridge-mcp-1.6.0
 node --version
 npm pkg get name version
 npm test
+node scripts/wait-task.mjs --help
 ```
+
+后续命令都在项目目录内运行。请将项目放在子代理可写的工作区之外。已有部署请单独保留私有配置、数据库和隧道文件，避免覆盖安装。如果已安装主代理技能，请用包内的 `skills/dot-subagents/` 更新技能副本，并重新加载客户端。
 
 云端联动还需自己管理的 Cloudflare 区域、一个专用主机名、`cloudflared` 和支持 MCP Events、签名 HTTPS 回调及原生子代理的 Dot 账户。请[选择云端支持的模型和推理强度](#指定模型和推理强度)。能够调用远程 MCP 工具不代表具备事件唤醒能力。
 
