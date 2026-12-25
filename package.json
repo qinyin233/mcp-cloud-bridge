@@ -1,6 +1,6 @@
 {
   "name": "dot-bridge-mcp",
-  "version": "1.5.3",
+  "version": "1.6.0",
   "description": "Dot Bridge MCP connects local coding agents to ChatGPT Dot through MCP Events for task dispatch, workspace access and result collection.",
   "type": "module",
   "license": "MIT",

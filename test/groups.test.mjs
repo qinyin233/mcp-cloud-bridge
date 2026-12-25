@@ -66,9 +66,25 @@ function setup(t, max = 2) {
       },
       task.provider,
     );
-  return { workspace, send, worker, claim, finish, open, db: () => store.db };
+  return { workspace, send, worker, claim, finish, open, config, db: () => store.db };
 }
 const member = (key, depends_on = [], extra = {}) => ({ key, prompt: 'Work ' + key, depends_on, ...extra });
+
+test('a disabled provider on restart reports blocked tasks without breaking admission', async t => {
+  const { send, config, open } = setup(t);
+  const other = await send('dispatch_group', {
+    provider: 'other', max_parallel: 1, tasks: [member('first'), member('second')],
+  });
+  const id = other.tasks[1].task_id;
+  const wait = () => send('wait_all', { task_ids: [id], wait_seconds: 0 });
+  assert.equal((await wait()).blocked_task_ids, undefined);
+  config.enabledProviders.delete('other');
+  open();
+  assert.deepEqual((await wait()).blocked_task_ids, [id]);
+  const unrelated = await send('dispatch', { prompt: 'unrelated' });
+  assert.equal(unrelated.denied, false);
+  assert.deepEqual((await wait()).blocked_task_ids, [id]);
+});
 
 test('explicit group member roles replace inherited command and write privileges', async (t) => {
   const { send, workspace, claim } = setup(t);

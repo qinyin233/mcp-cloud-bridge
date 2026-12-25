@@ -1,6 +1,6 @@
 # Dot Bridge MCP
 
-[English](./README.md) | **简体中文** · [快速开始](#快速开始) · [首个任务](#5-绑定-dot-并派发首个任务) · [选择模型](#指定模型和推理强度) · [代理操作指南](#代理操作指南) · [主代理技能](./skills/dot-subagents/SKILL.md) · [云端订阅提示](./docs/cloud-agent-prompt.md) · [安全说明](./SECURITY.md)
+[English](./README.md) | **简体中文** · [快速开始](#快速开始) · [首个任务](#5-绑定-dot-并派发首个任务) · [静默等待](#静默等待) · [选择模型](#指定模型和推理强度) · [代理操作指南](#代理操作指南) · [主代理技能](./skills/dot-subagents/SKILL.md) · [云端订阅提示](./docs/cloud-agent-prompt.md) · [安全说明](./SECURITY.md)
 
 通过本机 Codex 或其他 MCP 客户端，把任务交给 **ChatGPT Dot** 的原生子代理执行。你可以为每个任务指定模型和推理强度，限定工作区权限，再查看进度和验收结果。你还可以并行派发多个任务，或让同一个子代理继续下一轮。
 
@@ -29,13 +29,13 @@ flowchart LR
 
 ### 1. 在新目录测试源码
 
-Dot Bridge MCP 支持 Windows、Linux 和 macOS。请准备 **Node.js 22.22.1 或更高版本**、npm 和 Git。Windows 还需要 PowerShell 7（`pwsh`）。桥接服务使用 Node.js 内置的 SQLite，无第三方 npm 依赖。在只有自己可访问的目录下运行以下命令，确认输出的包名为 `dot-bridge-mcp`，版本为 `1.5.3`。
+Dot Bridge MCP 支持 Windows、Linux 和 macOS。请准备 **Node.js 22.22.1 或更高版本**、npm 和 Git。Windows 还需要 PowerShell 7（`pwsh`）。桥接服务使用 Node.js 内置的 SQLite，无第三方 npm 依赖。在只有自己可访问的目录下运行以下命令，确认输出的包名为 `dot-bridge-mcp`，版本为 `1.6.0`。
 
-可从 [GitHub Releases](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.5.3) 下载 `dot-bridge-mcp-1.5.3.zip` 或 `dot-bridge-mcp-1.5.3.tar.gz`。对照 `SHA256SUMS.txt` 核对压缩包的 SHA-256 值后解压。使用压缩包时跳过第一行 `git clone`，从 `cd` 开始执行。
+**使用静默等待时，请从 `main` 获取源码**，按下方命令安装，并更新客户端的[主代理技能](./skills/dot-subagents/SKILL.md)副本。
 
 ```sh
-git clone --branch v1.5.3 https://github.com/qinyin233/mcp-cloud-bridge.git dot-bridge-mcp-1.5.3
-cd dot-bridge-mcp-1.5.3
+git clone --branch main https://github.com/qinyin233/mcp-cloud-bridge.git dot-bridge-mcp
+cd dot-bridge-mcp
 node --version
 npm pkg get name version
 npm test
@@ -149,7 +149,29 @@ cloudflared tunnel route dns dot-bridge bridge.example.com
 }
 ```
 
-将返回的 `task_id` 和 `wait_seconds: 60` 交给 `dot_result`，未结束时继续等待。检查 `status: completed`、`policy_ok: true`、实际模型、推理强度、`submitted_by` 和 `raw_result` 中的原文 `DOT_OK`。未配置验收条件时 `verification_ok: null` 属正常情况。这次测试覆盖创建和交卷，控制事件与运行中取消还需用独立的临时任务验证。
+保存返回的任务 ID，按照[静默等待](#静默等待)选择可用的方式。任务结束后调用一次 `dot_result`。检查 `status: completed`、`policy_ok: true`、实际模型、推理强度、`submitted_by` 和 `raw_result` 中的原文 `DOT_OK`。未配置验收条件时 `verification_ok: null` 属正常情况。这次测试覆盖创建和交卷，控制事件与运行中取消还需用独立的临时任务验证。
+
+## 静默等待
+
+只派发一次，保存任务或组 ID，检查调度和投递状态。`dot_dispatch` 和 `dot_followup` 的 `wait_seconds` 可省略或设为 `0`。按顺序选择本机客户端能用的第一种方式。三个云端事件负责唤醒和控制 Dot。主代理通过下列方式接收完成通知。
+
+1. **MCP Tasks 通知。** 支持 [MCP Tasks（2026-07-28）](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks) 的客户端先检查 `server/discover`，在每次相关请求中声明 `params._meta["io.modelcontextprotocol/clientCapabilities"].extensions["io.modelcontextprotocol/tasks"] = {}`。该字段由客户端在协议层设置，不放进工具参数。`dot_dispatch`、`dot_followup` 或 `dot_dispatch_group` 返回 `resultType: "task"` 时，`taskId` 就是对应的任务或组 ID。在 `subscriptions/listen` 中传 `params.notifications.taskIds`，核对服务端确认的 ID，通过事件流接收 `notifications/tasks`。断连后用同一本机身份调用 `tasks/get`，重新订阅未完成的任务。关闭事件流只停止监听，`tasks/cancel` 会取消实际任务。
+
+   订阅确认和保活消息不会触发验收。正常运行时，每个任务或组只发一次结束通知，投递受阻时可能额外发送 `working` 提醒。整组要等所有成员结束。重连后按任务或组 ID 去重。即使协议状态为 `completed`，仍要检查 `result.isError` 和各任务的实际结果。
+2. **后台命令。** 若本地允许执行命令，且客户端能把后台进程的退出消息交给主代理，请在受信任的桥接安装目录下选一条命令作为后台作业运行。勿在委派给子代理的工作区执行脚本。用实际返回的 ID 替换示例值。一个进程可等待最多 64 个任务。若设置了 `DOT_BRIDGE_CONFIG`，请与服务保持一致。要指定凭据，可传 `--client codex` 或其他已配置的客户端名称。不要在命令行中传入令牌。
+
+   ```sh
+   node scripts/wait-task.mjs task_example
+   node scripts/wait-task.mjs task_first task_second
+   node scripts/wait-task.mjs --group group_example
+   ```
+
+   脚本每次等待最长 45 秒，自动续等，退出时输出一行 JSON。退出码 `0` 表示任务完成、策略匹配且未报告验收失败。`verification_ok: null` 表示未做验收。`1` 可能是投递受阻（`blocked`），也可能是任务结束（`finished`）但存在失败、取消或检查未通过。`2` 表示脚本错误，详情见标准错误流。`3` 表示等待超时。`--timeout` 以秒为单位，默认 21600 秒。脚本超时不会取消任务。
+3. **普通 MCP。** 调用 `dot_wait_all`，参数为 `{"task_ids":["task_example"],"wait_seconds":45}`，等整组时用 `group_id` 替代 `task_ids`。遇到 `timed_out` 时先检查 `blocked_task_ids`。若有阻塞，先核对投递情况，否则对尚未结束的任务续等。能用程序自动续等时优先交给程序，这种方式仍可能显示多次工具调用。
+
+正常运行时保持静默，用户询问或出现阻塞、停滞、失败时再介入。每个结束的任务只处理一次。任务组可用 `dot_group_status` 查成员，按成员 ID 各调一次 `dot_result`，核对实际状态、执行约定、验收结果和产物。仅收到通知不能证明验收通过。等待异常时先用 `dot_status` 或 `dot_group_status` 核对任务，再按原 ID 续等，避免重复派发。
+
+**验证自动通知。** 使用前两种方式时，选一个持续超过一分钟的任务，确认主代理无需用户追加消息或模型反复查询就能收到完成通知。客户端必须能把通知或进程退出消息交给主代理。只有宿主能恢复已结束的对话，缺少该能力时请保留当前回合直到验收。
 
 ## 指定模型和推理强度
 
@@ -185,7 +207,7 @@ cloudflared tunnel route dns dot-bridge bridge.example.com
 | 当前轮要改目标或补材料 | 改要求用 `dot_steer`，追加文字或附件用 `dot_message` | 原代理读取并确认指令，沿用本轮 ID 和令牌 |
 | 临时停工或恢复 | `dot_pause` 可选 `stop_running: true`，再用 `dot_resume` | 暂停时保存进度并轮询。恢复后检查哪些命令需要重新启动 |
 | 成员有成果或需要提醒同伴 | 共享成果用 `dot_shared_publish`，定向提醒用 `dot_send_message` | 发布记录不会唤醒同伴。定向消息只尝试唤醒已领取或运行中的成员，排队成员在领取时读消息 |
-| 等待或验收 | 单任务用 `dot_result`，任务组用 `dot_wait_any` 或 `dot_wait_all`，再逐个取结果 | 仍有命令时等候或停止。收到 `repair: true` 时由原代理在本轮修复、重测并重新提交 |
+| 等待或验收 | 先[静默等待](#静默等待)，再按任务 ID 各调一次 `dot_result` 验收 | 仍有命令时等候或停止。收到 `repair: true` 时由原代理在本轮修复、重测并重新提交 |
 | 上一轮已结束，需要继续 | 用 `dot_followup` 指定父任务或会话 | 按 `continuation` 复用或新建代理。即使复用，也换成本轮的新 ID、令牌和权限 |
 | 确定终止 | 单个用 `dot_cancel`，整组用 `dot_group_cancel` | 只中断仍绑定到被取消任务的工作者。不能仅凭代理名称中断 |
 
@@ -197,7 +219,7 @@ cloudflared tunnel route dns dot-bridge bridge.example.com
 
 - **`local_task.created`** 唤醒新任务或新一轮。按提供方和 `task_id` 去重。首次领取前保存私有随机 `claim_id`，网络重试沿用原值。已领取的重复通知交给原代理。缺少创建订阅时，先恢复订阅，再查 `dot_status`。只有已准入、投递已结束且尚未领取的任务可以用 `dot_redeliver` 补投创建通知。
 - **`local_task.control`** 提醒已有工作者读取指令。若早于创建通知到达，等领取时再读。即使没有该订阅或通知迟到，也要在阶段切换、写入前和交卷前调用 `get_task_control`。以返回的 `paused` 和有序消息为准，避免按通知到达顺序执行暂停或恢复。
-- **`local_task.cancelled`** 提醒云端停止对应轮次。记住已终止的任务 ID，忽略随后到达的旧通知。等待调度时取消、依赖失败或未领取过期可能没有回调。本地以状态和结果为准，没有独立的完成事件。
+- **`local_task.cancelled`** 提醒云端停止对应轮次。记住已终止的任务 ID，忽略随后到达的旧通知。等待调度时取消、依赖失败或未领取过期可能没有回调。完成通知走本机的[静默等待](#静默等待)流程，无需给云端增订第四个事件。
 
 **领取与重试**　首次传 `task_id` 和本轮私有 `claim_id`，重试沿用原键。已领取的活跃任务也可用本轮 `submit_token` 重读。不要同时传入两种凭据。首次领取若只传任务 ID，响应丢失后就无法重试。
 
@@ -262,7 +284,7 @@ cloudflared tunnel route dns dot-bridge bridge.example.com
 
 - 每组 1–64 个成员，共用一个提供方，各有独立会话。每个成员都需要 `prompt` 和组内唯一的 `key`。`depends_on` 引用同组成员的键，未知键或循环依赖会拒绝整组。前置任务失败、取消、策略检查未通过或配置的验收未通过时，后续依赖任务会被取消。依赖只控制启动顺序，隔离副本之间不会自动同步文件。
 - `maxConcurrentTasks` 默认每个提供方 6 个名额，可选提供方可通过 `providers.claude.maxConcurrentTasks` 或 `providers.grok.maxConcurrentTasks` 单独覆盖。组内 `max_parallel` 默认 64，两项范围均为 1–64。单任务与任务组共用名额。超出并发上限或写入范围重叠时，任务在 SQLite 排队。文件工具可用互不重叠的 `write_subdir`，允许执行命令的任务按整个工作区计算写入范围。
-- 保存 `group_id`，用 `dot_group_status` 查看 `tasks`、`queue_state` 和 `queue_reason`。`dot_wait_any` / `dot_wait_all` 接受 `group_id` 或 `task_ids`，默认等待 30 秒，最长 60 秒。下一轮可用 `exclude_task_ids` 排除已处理的任务。超时后检查 `pending_task_ids`。用 `dot_result` 取单个成员原文，`dot_group_cancel` 只取消未结束的成员。若已获名额但通知失败，该任务仍占用名额，检查订阅和领取状态。投递结束且仍未领取时可用 `dot_redeliver` 重投，也可取消任务。
+- 保存 `group_id`，用 `dot_group_status` 查看 `tasks`、`queue_state` 和 `queue_reason`。整组只需一处[静默等待](#静默等待)。使用普通 MCP 时，`dot_wait_any` / `dot_wait_all` 接受 `group_id` 或 `task_ids`，默认等待 30 秒，最长 60 秒。下一轮可用 `exclude_task_ids` 排除已处理的任务。超时后检查 `pending_task_ids`。用 `dot_result` 取单个成员原文，`dot_group_cancel` 只取消未结束的成员。若已获名额但通知失败，该任务仍占用名额，检查订阅和领取状态。投递结束且仍未领取时可用 `dot_redeliver` 重投，也可取消任务。
 
 ### 组内共享
 

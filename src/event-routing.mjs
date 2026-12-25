@@ -34,7 +34,9 @@ export function localInstructions(p) {
     'For an active turn use ' + p + '_steer for changed requirements, ' + p + '_message for extra context and ' + p + '_pause / ' + p + '_resume for a temporary hold. A missing local_task.control subscription requires worker polling. Check acknowledgement with ' + p + '_progress.',
     'Use ' + p + '_status before ' + p + '_redeliver. Only retry an admitted unclaimed task after delivery finishes. ' + p + '_cancel revokes access locally even if local_task.cancelled is missed.',
     'On cancellation check cancellation.stop_state with ' + p + '_status. Wait on stopping and inspect unconfirmed before reusing the workspace. stopped confirms tracked command shutdown and no_commands means none were active.',
-    'Use ' + p + '_result to check status, policy_ok and verification_ok. There is no completion webhook.',
+    'Dispatch once. Prefer negotiated MCP Tasks notifications. Otherwise, if the host reports background job exit, run node scripts/wait-task.mjs <task_id> or --group <group_id> from the trusted bridge installation. Never run a watcher from the delegated workspace or pass credentials on the command line.',
+    'Fallback: use ' + p + '_wait_all with task_ids or group_id and wait_seconds=45. Renew quietly on timeout, no progress narration. Check failed delivery, blocked_task_ids and deadlines. A timeout is not a cancellation. Keep waiting unless the host can deliver completion.',
+    'Read ' + p + '_result once per finished task to check status, policy_ok and verification_ok. There is no completion webhook.',
   ].join('\n');
 }
 

@@ -233,7 +233,7 @@ function plan(store, config, args, followup) {
 }
 
 // The complete graph must be valid before any member can be delivered.
-export function enqueue(store, config, args, action) {
+export function enqueue(store, config, args, action, taskClient) {
   const group = action === 'dispatch_group';
   if (!group && args.depends_on !== undefined) throw Error('Use dispatch_group to specify depends_on.');
   const members = group ? normalizeGroup(args) : [args];
@@ -281,6 +281,12 @@ export function enqueue(store, config, args, action) {
         ...(group ? { group_id: groupId, member_key: members[index].key } : {}),
       });
       tasks.push(task);
+    }
+    // A Tasks handle belongs to the authenticated local client. Persist it
+    // in the same transaction as the work, before any webhook can be sent.
+    if (taskClient) {
+      store.db.prepare('INSERT INTO local_task_handles(handle,client,anchor_id) VALUES(?,?,?)')
+        .run(groupId ?? tasks[0].taskId, taskClient, tasks[0].taskId);
     }
     store.db.exec('COMMIT');
     return { groupId, tasks, branch: plans[0].branch };

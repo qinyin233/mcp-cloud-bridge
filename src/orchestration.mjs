@@ -63,7 +63,7 @@ function schemas(base, prefix) {
     ],
     [
       'wait_all',
-      'Wait up to 60s for every selected task. Provide group_id or task_ids. Retrieve full outputs by task ID.',
+      'Fallback only. Wait quietly for group_id or task_ids (one ID is valid). Use wait_seconds=45. On timed_out renew pending IDs without narrating progress. Inspect blocked_task_ids before retrying. Read dot_result once per finished task.',
       obj(selection),
     ],
     [
@@ -162,7 +162,7 @@ export function orchestration({ store, config, prefix, base, push, pushCancel, s
     );
   }
 
-  async function call(name, args) {
+  async function call(name, args, taskClient) {
     const action = name.slice(prefix.length + 1);
     if (action.startsWith('workspace_')) return runIsolationTool(name, args, { store, config });
     if (action.startsWith('shared_') || action === 'send_message')
@@ -188,8 +188,10 @@ export function orchestration({ store, config, prefix, base, push, pushCancel, s
       const cancelled = await cancel(groupTasks(store, args.group_id), reason, args.group_id);
       return { ...status(args.group_id), cancelled: cancelled.map((t) => t.task_id) };
     }
-    const { tasks, groupId, branch } = enqueue(store, config, args, action);
+    const { tasks, groupId, branch } = enqueue(store, config, args, action, taskClient);
     const sends = scheduler.pump();
+    // Native Tasks clients can subscribe while delivery is still in flight.
+    if (taskClient) return groupId ?? tasks[0].taskId;
     const deliveries = await Promise.all(
       tasks.map((t) => sends.get(t.taskId) ?? { waiting: true, attempted: 0, succeeded: 0, deliveries: [] }),
     );

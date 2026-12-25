@@ -239,6 +239,10 @@ export class BridgeStore {
         state TEXT NOT NULL CHECK(state IN ('waiting','sending','ready')), reason TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_task_queue_state ON task_queue(state);
+      CREATE TABLE IF NOT EXISTS local_task_handles (
+        handle TEXT PRIMARY KEY, client TEXT NOT NULL,
+        anchor_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE
+      );
     `);
     if (!this.db.prepare('PRAGMA table_info(task_queue)').all().some(c => c.name === 'admitted_ms')) {
       this.db.exec('ALTER TABLE task_queue ADD COLUMN admitted_ms INTEGER');

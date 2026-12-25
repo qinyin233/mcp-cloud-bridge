@@ -7,6 +7,7 @@ import { initControl, localControlTools, localControl, controlState } from './co
 import { deliverWebhookEvent, getAllowedWebhookHosts } from './webhooks.mjs';
 
 import { localVersions as SUPPORTED_VERSIONS, version } from './protocol.mjs';
+import { localTasks } from './local-tasks.mjs';
 const MAX_WAIT_SECONDS = 60;
 
 const AGY_TOOLS = [
@@ -198,7 +199,7 @@ const AGY_TOOLS = [
   {
     name: 'dot_result',
     description:
-      'Fetch the native verbatim result returned by the Dot subagent along with all workspace write audit entries. Supports optional wait_seconds long-polling (up to 60s).',
+      'Fetch the native verbatim result and workspace audit once at completion. Prefer MCP Tasks notifications, a trusted background wait-task.mjs job, or quiet dot_wait_all for pending work. Optional wait_seconds up to 60s.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -500,7 +501,7 @@ export function createAgyMcpHandler({ store, config, log }) {
     pushCancel: (task, reason, killedProcesses) =>
       pushCancelToSubscribers({ store, config, task, reason, killedProcesses, log }),
   });
-  return async function handleAgyRpc(message) {
+  async function handleAgyRpc(message) {
     if (!message || typeof message !== 'object' || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
       return jsonRpcError(message?.id, -32600, 'Invalid JSON-RPC 2.0 request.');
     }
@@ -726,5 +727,7 @@ export function createAgyMcpHandler({ store, config, log }) {
       log?.(`AGY RPC error (${method}): ${err.message}`);
       return jsonRpcError(id, -32000, err.message || 'Internal error');
     }
-  };
+  }
+  handleAgyRpc.tasks = localTasks({ store, team, call: handleAgyRpc });
+  return handleAgyRpc;
 }

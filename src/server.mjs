@@ -1,4 +1,4 @@
-import { localVersions, remoteVersions, version } from './protocol.mjs';
+import { localVersions, remoteVersions, taskVersion, version } from './protocol.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -71,7 +71,14 @@ async function dispatchMcpHttp(req, res, rpcHandler, context = {}, isTls = false
   }
   const protocol = req.headers['mcp-protocol-version'];
   const supported = context.provider ? remoteVersions : localVersions;
-  if (protocol !== undefined && !supported.includes(protocol)) {
+  if (protocol !== undefined && !supported.includes(protocol) && !(context.client && protocol === taskVersion)) {
+    if (context.client) {
+      sendJson(res, 400, { jsonrpc: '2.0', id: null, error: {
+        code: -32022, message: 'Unsupported protocol version.',
+        data: { supported: [taskVersion, ...localVersions], requested: protocol },
+      } });
+      return;
+    }
     sendJson(res, 400, { error: 'Unsupported MCP-Protocol-Version.' }, {}, isTls);
     return;
   }
@@ -130,6 +137,12 @@ async function dispatchMcpHttp(req, res, rpcHandler, context = {}, isTls = false
   const responseHeaders = {};
   if (typeof reqProtocolHeader === 'string' && reqProtocolHeader.trim() !== '') {
     responseHeaders['MCP-Protocol-Version'] = reqProtocolHeader.trim();
+  }
+
+  if (context.client && (protocol === taskVersion ||
+      parsed?.params?._meta?.['io.modelcontextprotocol/protocolVersion'] === taskVersion)) {
+    return rpcHandler.tasks.handle(req, res, parsed, context.client,
+      (code, body) => sendJson(res, code, body, responseHeaders));
   }
 
   if (Array.isArray(parsed)) {
@@ -324,6 +337,7 @@ export function createBridgeServer(overrides = {}) {
       };
     },
     async stop() {
+      handleAgyRpc.tasks.close();
       await store.scheduler.stop();
       await shutdownCommands();
       await Promise.all([

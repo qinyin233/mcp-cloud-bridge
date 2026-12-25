@@ -79,6 +79,22 @@ export function createScheduler({ store, config, push, log }) {
     throw new Error('unclaimedTaskTimeoutSeconds must be an integer from 0 to 604800.');
   }
   const db = store.db;
+  const listeners = new Set();
+  const checkDelivery = db.prepare(`SELECT t.status,q.state,q.reason
+    FROM tasks t JOIN task_queue q USING(task_id) WHERE t.task_id=?`);
+  function blocked(id) {
+    if (inflight.has(id)) return false;
+    const row = checkDelivery.get(id);
+    return row?.status === 'queued' && (row.reason === 'provider_disabled' || row.state === 'ready');
+  }
+  function notifyObservers(id) {
+    // Group admission may invalidate several dependants within one transaction.
+    // Observe committed state only and never let a broken client fail a submission.
+    if (listeners.size) queueMicrotask(() => {
+      if (stopped || db.isOpen === false) return;
+      for (const fn of listeners) fn(id);
+    });
+  }
   const reason = db.prepare('UPDATE task_queue SET reason=? WHERE task_id=? AND reason IS NOT ?');
   const reserve = db.prepare(
     "UPDATE task_queue SET state='sending',reason=NULL WHERE task_id=? AND state='waiting'",
@@ -105,11 +121,13 @@ export function createScheduler({ store, config, push, log }) {
     const request = push(task).finally(() => {
       inflight.delete(id);
       if (db.isOpen !== false) renew(id);
+      notifyObservers(id);
     });
     inflight.set(id,request);
     return request;
   }
   function notify(id) {
+    notifyObservers(id);
     for (const w of [...waiters]) if (w.ids.has(id)) w.check();
   }
   // Every admission reserves a slot in the same synchronous transaction.
@@ -143,7 +161,7 @@ export function createScheduler({ store, config, push, log }) {
         if (reject.has(id)) continue;
         const blocked = why(row, active);
         if (blocked) {
-          reason.run(blocked, id, blocked);
+          if (reason.run(blocked, id, blocked).changes && blocked === 'provider_disabled') notifyObservers(id);
           continue;
         }
         if (reserve.run(id).changes) {
@@ -198,6 +216,7 @@ export function createScheduler({ store, config, push, log }) {
         .finally(() => {
           inflight.delete(id);
           if (db.isOpen !== false) ready.run(Date.now(),id);
+          notifyObservers(id);
         });
       inflight.set(id, request);
       sends.set(id, request);
@@ -272,8 +291,10 @@ export function createScheduler({ store, config, push, log }) {
           if (!met && !timeout) return;
           clearTimeout(timer);
           waiters.delete(waiter);
+          const blockedIds = !met ? [...selected].filter(blocked) : [];
           resolve({
             timed_out: !met,
+            ...(blockedIds.length ? { blocked_task_ids: blockedIds } : {}),
             all_done: finished.length === tasks.length,
             finished: finished.map((t) => summarize(t, store)),
             pending_task_ids: tasks.filter((t) => !terminal(t.status)).map((t) => t.taskId),
@@ -297,6 +318,11 @@ export function createScheduler({ store, config, push, log }) {
     pump,
     wait,
     notify,
+    blocked,
+    observe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
     lock,
     closingTasks: () => [...closing.values()],
     release,

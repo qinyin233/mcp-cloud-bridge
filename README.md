@@ -1,6 +1,6 @@
 # Dot Bridge MCP
 
-**English** | [简体中文](./README.zh-CN.md) · [Quick start](#quick-start) · [First task](#5-bind-dot-and-send-a-first-task) · [Choose a model](#choose-a-model-and-reasoning-effort) · [Agent guide](#agent-guide) · [Local skill](./skills/dot-subagents/SKILL.md) · [Cloud subscription prompt](./docs/cloud-agent-prompt.md) · [Security](./SECURITY.md)
+**English** | [简体中文](./README.zh-CN.md) · [Quick start](#quick-start) · [First task](#5-bind-dot-and-send-a-first-task) · [Quiet waiting](#quiet-waiting) · [Choose a model](#choose-a-model-and-reasoning-effort) · [Agent guide](#agent-guide) · [Local skill](./skills/dot-subagents/SKILL.md) · [Cloud subscription prompt](./docs/cloud-agent-prompt.md) · [Security](./SECURITY.md)
 
 Delegate tasks from Codex or another local MCP client to native **ChatGPT Dot** subagents. For each task, choose a model and reasoning effort, limit workspace access, track progress and review the result. You can also run a group of tasks in parallel and follow up with the same subagent.
 
@@ -29,13 +29,13 @@ flowchart LR
 
 ### 1. Test a clean copy
 
-Dot Bridge MCP runs on Windows, Linux and macOS with **Node.js 22.22.1 or later**, npm and Git. Windows also requires PowerShell 7 (`pwsh`). The bridge uses the SQLite module built into Node.js and has no third-party npm dependencies. Run the commands below in a private directory. Check that the package name is `dot-bridge-mcp` and the version is `1.5.3`.
+Dot Bridge MCP runs on Windows, Linux and macOS with **Node.js 22.22.1 or later**, npm and Git. Windows also requires PowerShell 7 (`pwsh`). The bridge uses the SQLite module built into Node.js and has no third-party npm dependencies. Run the commands below in a private directory. Check that the package name is `dot-bridge-mcp` and the version is `1.6.0`.
 
-Download `dot-bridge-mcp-1.5.3.zip` or `dot-bridge-mcp-1.5.3.tar.gz` from [GitHub Releases](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.5.3). Compare the archive's SHA-256 digest with `SHA256SUMS.txt` and extract it. If you downloaded an archive, skip the `git clone` line and start with `cd`.
+**Use the `main` branch for quiet waiting.** Follow the commands below and update any installed copy of the [local agent skill](./skills/dot-subagents/SKILL.md).
 
 ```sh
-git clone --branch v1.5.3 https://github.com/qinyin233/mcp-cloud-bridge.git dot-bridge-mcp-1.5.3
-cd dot-bridge-mcp-1.5.3
+git clone --branch main https://github.com/qinyin233/mcp-cloud-bridge.git dot-bridge-mcp
+cd dot-bridge-mcp
 node --version
 npm pkg get name version
 npm test
@@ -149,7 +149,29 @@ Check both processes. For Codex repeat `npm run check-codex -- --live`. A local 
 }
 ```
 
-Pass the returned `task_id` and `wait_seconds: 60` to `dot_result`. Repeat while pending. Check `status: completed`, `policy_ok: true`, the actual model and effort, `submitted_by` and the exact `DOT_OK` reply in `raw_result`. Expect `verification_ok: null` without acceptance criteria. This tests creation and submission. Verify live control and cancellation separately with a disposable task.
+Keep the returned task ID and choose a [quiet waiting](#quiet-waiting) method. Call `dot_result` once when the task finishes. Check `status: completed`, `policy_ok: true`, the actual model and effort, `submitted_by` and the exact `DOT_OK` reply in `raw_result`. Expect `verification_ok: null` without acceptance criteria. This tests creation and submission. Verify live control and cancellation separately with a disposable task.
+
+## Quiet waiting
+
+Dispatch once. Keep the returned task or group ID and check admission and delivery. For `dot_dispatch` and `dot_followup`, omit `wait_seconds` or set it to `0`. Choose the first option the local host can actually use. The three cloud events wake and control Dot. Completion goes back to the local host separately.
+
+1. **MCP Tasks notifications.** A client supporting [MCP Tasks (2026-07-28)](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks) checks `server/discover` and declares `params._meta["io.modelcontextprotocol/clientCapabilities"].extensions["io.modelcontextprotocol/tasks"] = {}` on each participating request. These are protocol fields outside the tool arguments. For `dot_dispatch`, `dot_followup` or `dot_dispatch_group`, a `resultType: "task"` response carries `taskId`, equal to the bridge task or group ID. Send `subscriptions/listen` with `params.notifications.taskIds`, check the acknowledged IDs and read `notifications/tasks` on the event stream. After a disconnect use `tasks/get` with the same local identity and resubscribe to unfinished work. `tasks/cancel` cancels the actual work. Closing the stream just stops listening.
+
+   The stream sends a subscription acknowledgment, keepalive comments and one terminal notification per handle. A delivery problem may also produce a `working` warning. A group finishes when all its members settle. Deduplicate replayed notifications by handle after reconnecting. Check `result.isError` and the individual results even when the protocol reports `completed`.
+2. **Background command.** If local execution is allowed and the host reports process exits to the agent, start **one** of the commands below as a tracked job from the trusted bridge installation. Never run a helper from the delegated workspace. Replace the example IDs with actual IDs from the bridge. A single process can monitor up to 64 tasks. Keep the local configuration private and use the same `DOT_BRIDGE_CONFIG` as the service if set. To select a credential, pass `--client codex` or another configured name. Never pass a token on the command line.
+
+   ```sh
+   node scripts/wait-task.mjs task_example
+   node scripts/wait-task.mjs task_first task_second
+   node scripts/wait-task.mjs --group group_example
+   ```
+
+   The helper renews waits of up to 45 seconds internally. Read its single JSON message at exit. Code `0` means completed with matching policy and no failed checks. `verification_ok: null` means unverified. Code `1` can mean `blocked` (check delivery) or `finished` with a failed or cancelled task or a rejected check. Code `2` reports a helper error on stderr. Code `3` means the wait expired (`--timeout` in seconds, default 21600). Stopping the helper leaves work running.
+3. **Plain MCP.** Call `dot_wait_all` with `{"task_ids":["task_example"],"wait_seconds":45}` or use `group_id` in place of `task_ids`. On `timed_out`, investigate any `blocked_task_ids` for delivery problems. Otherwise renew the wait for the same pending work. Automate renewals when possible. This fallback may still require visible tool calls.
+
+Stay quiet during normal work. Respond to user questions, blockers, stalls and failures. Handle each terminal task once. For groups, use `dot_group_status` to identify members. Call `dot_result` once per finished task to verify the actual status, policy, checks and artifacts. A notification alone cannot prove success. On a broken wait, check `dot_status` or `dot_group_status` and resume waiting with the same ID. Never dispatch a duplicate.
+
+**Check automatic delivery.** For either of the first two methods, try a task lasting over a minute. Confirm the parent receives completion without a fresh user message or repeated model checks. A host must route notifications or job exits to the agent. Only the host can resume an ended conversation. If that capability is unavailable, keep the turn open for verification.
 
 ## Choose a model and reasoning effort
 
@@ -185,7 +207,7 @@ The local agent dispatches work, guides it and checks the result. The cloud work
 | Change requirements or add context mid-turn | Use `dot_steer` for new requirements or `dot_message` for text and attachments. | Read and acknowledge the update on the same worker with the current ID and token. |
 | Suspend or resume | Use `dot_pause` with optional `stop_running: true`, then `dot_resume`. | Save progress and poll while paused. Check which commands need restarting after resume. |
 | Share findings or alert a peer | Use `dot_shared_publish` for a record or `dot_send_message` for a specific member. | Publishing sends no wake-up. A direct message can wake a claimed or running member. Other recipients read it at claim. |
-| Wait or verify | Use `dot_result` for one task. For groups, use `dot_wait_any` or `dot_wait_all`, then fetch individual results. | Wait for or stop outstanding commands. On `repair: true`, fix, retest and resubmit in the same turn. |
+| Wait or verify | Use [quiet waiting](#quiet-waiting), then call `dot_result` once per finished task. | Wait for or stop outstanding commands. On `repair: true`, fix, retest and resubmit in the same turn. |
 | Continue a finished turn | Use `dot_followup` with a parent task or session. | Follow `continuation` to reuse or replace the worker. Even a reused worker must switch to the new task ID, token and permissions. |
 | Terminate work | Use `dot_cancel` or `dot_group_cancel`. | Interrupt only a worker still assigned to the cancelled task. A matching name alone is insufficient. |
 
@@ -197,7 +219,7 @@ Before dispatch, call `dot_subscriptions` for the intended `provider` and `chann
 
 - **`local_task.created`** wakes a new task or turn. Deduplicate by provider and `task_id`. Save a private random `claim_id` before claiming and reuse it on network retries. Route duplicates to the existing worker. If the creation subscription is missing, restore it and check `dot_status`. Use `dot_redeliver` only for an admitted, unclaimed task once delivery has finished. It retries creation only.
 - **`local_task.control`** prompts the existing worker to fetch updates. If it arrives before creation, read updates at claim. Even when notifications are missing or delayed, poll `get_task_control` at milestones, before writes and before submission. Follow the returned `paused` state and ordered messages. Pause and resume notifications can arrive out of order.
-- **`local_task.cancelled`** asks the cloud to stop the matching turn. Remember closed task IDs and ignore late notifications. Cancellation before admission, dependency failure and claim expiry can pass without a callback. Check the local status and result. There is no separate completion event.
+- **`local_task.cancelled`** asks the cloud to stop the matching turn. Remember closed task IDs and ignore late notifications. Cancellation before admission, dependency failure and claim expiry can pass without a callback. Handle completion on the [local client](#quiet-waiting). No fourth cloud event is needed.
 
 **Claim retries.** Start with `get_local_task(task_id, claim_id)` and reuse the same private key on retries. Once claimed, an active task also accepts `get_local_task(task_id, submit_token)` for rereads. Never send both credentials together. Claiming with only a task ID works once and leaves no retry key if the response is lost.
 
@@ -262,7 +284,7 @@ This `dot_dispatch_group` example assumes an unrestricted main agent and an allo
 
 - Each group has one provider and 1–64 members. Each member gets an independent session and needs a unique `key` and a `prompt`. `depends_on` references keys within the group. The bridge rejects unknown dependencies and cycles before dispatch. A failed or cancelled prerequisite cancels dependent work, as does failure of a policy or configured acceptance check. Dependencies control admission. Files in isolated copies stay separate.
 - `maxConcurrentTasks` defaults to 6 per provider. For an optional provider use `providers.claude.maxConcurrentTasks` or `providers.grok.maxConcurrentTasks`. A group also has a `max_parallel` limit of 64 by default. Both accept 1–64. Single tasks and groups share capacity. SQLite queues work when capacity runs out or write scopes overlap. Separate `write_subdir` values let file-only writers run concurrently. Execution reserves the entire workspace.
-- Keep `group_id`. Call `dot_group_status` to inspect `tasks`, `queue_state` and `queue_reason`. Use `dot_wait_any` or `dot_wait_all` with either `group_id` or `task_ids`. Waits default to 30 seconds and allow up to 60. Inspect `pending_task_ids` on timeout and use `exclude_task_ids` for results already handled. Retrieve individual outputs with `dot_result`. `dot_group_cancel` preserves finished work. An admitted task still occupies capacity after failed delivery. Check subscriptions and claim status. Once delivery finishes, use `dot_redeliver` if still unclaimed, or cancel the task.
+- Keep `group_id`. Call `dot_group_status` to inspect `tasks`, `queue_state` and `queue_reason`. Use one [quiet wait](#quiet-waiting) for the group. Plain MCP clients can call `dot_wait_any` or `dot_wait_all` with either `group_id` or `task_ids`. Waits default to 30 seconds and allow up to 60. Inspect `pending_task_ids` on timeout and use `exclude_task_ids` for results already handled. Retrieve individual outputs with `dot_result`. `dot_group_cancel` preserves finished work. An admitted task still occupies capacity after failed delivery. Check subscriptions and claim status. Once delivery finishes, use `dot_redeliver` if still unclaimed, or cancel the task.
 
 ### Exchange notes within a group
 
@@ -325,7 +347,7 @@ Review outbound ranges regularly. `pwsh -File ./deploy/windows/refresh-egress.ps
 | `dot_progress` | Read the timeline. Pass `next_id` as the next `after_id` and optionally wait up to 30 seconds |
 | `dot_cancel` | Revoke access, request local command shutdown and attempt a `local_task.cancelled` notification. Check `cancellation.stop_state`. |
 | `dot_status` | Inspect task state, progress heartbeat, webhook deliveries, writes, and commands |
-| `dot_result` | Long-poll (`wait_seconds` up to 60s) and fetch verbatim `raw_result` + write/command audit trail |
+| `dot_result` | Fetch `raw_result` and the write/command audit trail at completion. Optional `wait_seconds` up to 60s |
 | `dot_list_tasks` | List recent tasks filtered by status/limit |
 | `dot_subscriptions` | Check `coverage.events` for a provider and channel, subscription expiry (`refresh_before`) and last delivery status |
 | `dot_redeliver` | Retry an admitted, unclaimed task once the prior delivery has finished |
