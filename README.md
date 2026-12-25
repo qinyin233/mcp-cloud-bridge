@@ -1,6 +1,6 @@
-# dot-bridge-mcp · 1.5.2
+# dot-bridge-mcp · 1.5.3
 
-**English** | [简体中文](./README.zh-CN.md) · [Install](#quick-start) · [Upgrade from v1.2.2](#upgrade-from-v122) · [Agent guide](#agent-guide) · [Local skill](./skills/dot-subagents/SKILL.md) · [Cloud subscription prompt](./docs/cloud-agent-prompt.md) · [Security](./SECURITY.md)
+**English** | [简体中文](./README.zh-CN.md) · [Install](#quick-start) · [Choose a model](#choose-a-model-and-reasoning-effort) · [Upgrade from v1.2.2](#upgrade-from-v122) · [Agent guide](#agent-guide) · [Local skill](./skills/dot-subagents/SKILL.md) · [Cloud subscription prompt](./docs/cloud-agent-prompt.md) · [Security](./SECURITY.md)
 
 Delegate a task from local Codex or another MCP client to **ChatGPT Dot**. Dot uses a native subagent and returns its original reply, progress and verification evidence. The local service uses Node.js and SQLite with no third-party npm dependencies. The package is `dot-bridge-mcp`. The [GitHub repository](https://github.com/qinyin233/mcp-cloud-bridge) retains its original name.
 
@@ -10,6 +10,8 @@ Delegate a task from local Codex or another MCP client to **ChatGPT Dot**. Dot u
 | Cloud Dot | `https://bridge.example.com/dot/<bridgeSecret>/mcp` through a tunnel to port `18766` | Receive events, claim with `get_local_task`, work within the grant and call `submit_task_result`. |
 
 **Codex says it needs a task ID or cannot find the dispatch tool?** Search all connected servers for `dot_dispatch`, including names with a server prefix. Seeing only `get_local_task`, `workspace_*` and `submit_task_result` indicates that only the worker tools have been discovered. [Connect the local dispatcher](#2-connect-local-codex) and reload Codex. No existing task ID or separate dispatch CLI is needed. Never add the local Bearer token to the public connector.
+
+**[Version 1.5.3](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.5.3)** updates the local skill to honor the model and effort you select. If you already use the 1.5.2 source, update any installed copy of the [skill](./skills/dot-subagents/SKILL.md) and review the [cloud instructions](./docs/cloud-agent-prompt.md). Keep your existing configuration and subscriptions.
 
 ## Upgrade from v1.2.2
 
@@ -33,19 +35,21 @@ flowchart LR
 
 ## Quick start
 
-### 1. Test a clean checkout
+### 1. Test a clean copy
 
 Use **Node.js 22.22.1 or later**, npm and Git on Windows, Linux or macOS. On Windows install PowerShell 7 (`pwsh`). Run the commands from a new, private working directory. Check the reported package and version against this guide. There is no build or dependency install step.
 
+Download `dot-bridge-mcp-1.5.3.zip` or `dot-bridge-mcp-1.5.3.tar.gz` from [GitHub Releases](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.5.3). Compare the archive's SHA-256 digest with `SHA256SUMS.txt` and extract it. If you downloaded an archive, skip the `git clone` line and start with `cd`.
+
 ```sh
-git clone --branch main https://github.com/qinyin233/mcp-cloud-bridge.git dot-bridge-1.5.2
-cd dot-bridge-1.5.2
+git clone --branch v1.5.3 https://github.com/qinyin233/mcp-cloud-bridge.git dot-bridge-mcp-1.5.3
+cd dot-bridge-mcp-1.5.3
 node --version
 npm pkg get name version
 npm test
 ```
 
-For cloud use, you also need a dedicated hostname in a Cloudflare zone you manage, `cloudflared` and a Dot account with MCP Events, signed HTTPS callbacks and native subagents. The defaults request `gpt-6.2-astra` at `max`. Check that your runtime can provide both. A remote MCP connection alone does not establish event support.
+For cloud use, you also need a dedicated hostname in a Cloudflare zone you manage, `cloudflared` and a Dot account with MCP Events, signed HTTPS callbacks and native subagents. Choose a [model and reasoning effort](#choose-a-model-and-reasoning-effort) available in your Dot runtime. A remote MCP connection alone does not establish event support.
 
 ### 2. Connect local Codex
 
@@ -154,6 +158,28 @@ Check both processes. For Codex repeat `npm run check-codex -- --live`. A local 
 ```
 
 Pass the returned `task_id` and `wait_seconds: 60` to `dot_result`. Repeat while pending. Check `status: completed`, `policy_ok: true`, the actual model and effort, `submitted_by` and the exact `DOT_OK` reply in `raw_result`. Expect `verification_ok: null` without acceptance criteria. This tests creation and submission. Verify live control and cancellation separately with a disposable task.
+
+## Choose a model and reasoning effort
+
+For a request like “use 6.2 Sol at max”, pass both fields directly to `dot_dispatch`. A model name in the prompt alone does not set the execution contract. This example assumes a local agent with full permissions delegating a read-only task without a workspace.
+
+```json
+{
+  "caller_mode": "full",
+  "mode": "readonly",
+  "model": "gpt-6.2-sol",
+  "reasoning_effort": "max",
+  "prompt": "Calculate 79 × 83 + 17."
+}
+```
+
+| Call | How the bridge selects each field |
+|---|---|
+| `dot_dispatch` | Explicit values override the configured defaults. The shipped Dot defaults are `gpt-6.2-astra` and `max`. |
+| `dot_dispatch_group` | Set group defaults at the top level. Each member can override `model`, `reasoning_effort` or both. |
+| `dot_followup` | Omitted fields inherit the parent task’s settings. Use `continuation_mode="fresh"` to switch workers when needed. If `require_reuse` conflicts with the new settings, report failure. |
+
+Check `required_model` and `required_effort` in the dispatch response. The worker must follow `execution_contract.required_model` and `execution_contract.required_reasoning_effort` or report failure. Compare `actual_model` and `actual_effort` in `dot_result` with the request. A task can be `completed` with `policy_ok=false`. Read `policy_warning` before accepting the result. A match verifies consistency with the worker’s report. It cannot independently prove which model the platform ran.
 
 ## Agent guide
 

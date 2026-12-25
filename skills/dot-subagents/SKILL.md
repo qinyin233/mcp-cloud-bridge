@@ -1,11 +1,11 @@
 ---
 name: dot-subagents
-description: Delegate heavy reasoning, deep debugging, architecture review, multimodal inspection, or autonomous coding/testing tasks to Cloud ChatGPT Dot's native gpt-6.2-astra (max) subagent via the local dot-bridge MCP server and retrieve its verbatim native output.
+description: Delegate reasoning, debugging, reviews, multimodal inspection, or coding and testing to a native ChatGPT Dot subagent via dot-bridge. Select the requested model and reasoning effort and retrieve its verbatim output.
 ---
 
-# Using Dot Native Subagents (`dot-bridge` MCP v1.5.2)
+# Using Dot Native Subagents (`dot-bridge` MCP v1.5.3)
 
-Use this workflow whenever the user asks to delegate a task to ChatGPT Dot or to Dot's `gpt-6.2-astra` (`max`) subagent, or when a heavy task benefits from delegating to `dot-subagent`.
+Use this workflow when the user asks to delegate to ChatGPT Dot or a Dot subagent, or when a heavy task benefits from delegating to `dot-subagent`.
 
 ## Check the route before dispatch
 
@@ -30,11 +30,19 @@ Work from the local `dot_*` tools. Pass the worker instructions below in the tas
 
 If only creation and cancellation are covered, ask the worker in the task prompt to poll `get_task_control` between steps and acknowledge pending changes before submission. If requirements change, send `dot_steer` and confirm the ACK via `dot_progress` on the same task.
 
+## Select the model and reasoning effort
+
+Pass the user's choice in the top-level `model` and `reasoning_effort` fields. For example, “6.2 Sol max” means `model="gpt-6.2-sol"` and `reasoning_effort="max"`. A model named only in the prompt does not set the execution contract. If unspecified, let the bridge apply its configured defaults (normally `gpt-6.2-astra` and `max`).
+
+Group members can override each group default separately. A follow-up inherits omitted fields from its parent. When switching models or effort, use `continuation_mode="fresh"` if the existing worker cannot switch. If the user requires the same worker, report any incompatibility without silently replacing it.
+
+Check `required_model` and `required_effort` on dispatch. Require the cloud worker to follow the exact execution contract or report failure. Compare `actual_model` and `actual_effort` on return and require `policy_ok=true`. The cloud worker reports these values. Matching fields alone cannot verify the underlying runtime.
+
 ## Choose the next action
 
 | Situation | Local action |
 |---|---|
-| Independent task | `dot_dispatch` with a self-contained `prompt` and optional `workspace`. For Dot set `model="gpt-6.2-astra"` and `reasoning_effort="max"`. Require native delegation and report any mismatch. |
+| Independent task | `dot_dispatch` with a self-contained `prompt`, optional `workspace` and the selected model and effort. Require native delegation and report any mismatch. |
 | Independent or dependent work on one provider | `dot_dispatch_group`. Keep `group_id` and the member task IDs. |
 | Change instructions during an open turn | `dot_steer` on that `task_id`. Pending steering blocks edits and new commands until acknowledged. |
 | Add context or media | `dot_message` on the same task. All pending controls must be acknowledged before submission. |

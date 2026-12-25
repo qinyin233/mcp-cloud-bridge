@@ -1,6 +1,6 @@
-# dot-bridge-mcp · 1.5.2
+# dot-bridge-mcp · 1.5.3
 
-[English](./README.md) | **简体中文** · [安装](#快速开始) · [从 v1.2.2 升级](#从-v122-升级) · [代理操作指南](#代理操作指南) · [主代理技能](./skills/dot-subagents/SKILL.md) · [云端订阅提示](./docs/cloud-agent-prompt.md) · [安全说明](./SECURITY.md)
+[English](./README.md) | **简体中文** · [安装](#快速开始) · [选择模型](#指定模型和推理强度) · [从 v1.2.2 升级](#从-v122-升级) · [代理操作指南](#代理操作指南) · [主代理技能](./skills/dot-subagents/SKILL.md) · [云端订阅提示](./docs/cloud-agent-prompt.md) · [安全说明](./SECURITY.md)
 
 本机 Codex 或其他 MCP 客户端可以把任务派给 **ChatGPT Dot**。Dot 使用原生子代理执行，返回原始答复、进度和验收证据。桥接服务运行在本机，使用 Node.js 内置 SQLite，无第三方 npm 依赖。软件包名为 `dot-bridge-mcp`，[GitHub 仓库](https://github.com/qinyin233/mcp-cloud-bridge)沿用原名。
 
@@ -10,6 +10,8 @@
 | 云端 Dot | `https://bridge.example.com/dot/<bridgeSecret>/mcp`，隧道转到 `18766` | 接收事件，调用 `get_local_task` 领取任务，按授权执行，最后调用 `submit_task_result`。 |
 
 **Codex 提示“没有任务 ID”或“找不到派发接口”？** 先从全部已连接的服务搜索 `dot_dispatch`，包括带服务名前缀的工具。只发现 `get_local_task`、`workspace_*` 和 `submit_task_result` 时，当前可见的只有云端执行工具。先[接入本机派发端](#2-接入本机-codex)，再重新加载 Codex。新派发无需用户提供任务 ID，也无需单独的派发 CLI。切勿把本地 Bearer 令牌填入公网连接器。
+
+**[1.5.3 版](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.5.3)** 更新了本地主代理技能，派发时优先采用你指定的模型和推理强度。正在使用 1.5.2 源码的用户，请更新已安装的[技能副本](./skills/dot-subagents/SKILL.md)，并核对[云端执行指令](./docs/cloud-agent-prompt.md)。已有配置与订阅可继续使用。
 
 ## 从 v1.2.2 升级
 
@@ -37,15 +39,17 @@ flowchart LR
 
 Windows、Linux、macOS 均需 **Node.js 22.22.1 或更高版本**、npm 和 Git。Windows 请安装 PowerShell 7（`pwsh`）。在只有自己可访问的新目录下运行以下命令，确认输出的包名和版本与本文一致。无需安装第三方 npm 依赖或构建。
 
+可从 [GitHub Releases](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.5.3) 下载 `dot-bridge-mcp-1.5.3.zip` 或 `dot-bridge-mcp-1.5.3.tar.gz`。对照 `SHA256SUMS.txt` 核对压缩包的 SHA-256 值后解压。使用压缩包时跳过第一行 `git clone`，从 `cd` 开始执行。
+
 ```sh
-git clone --branch main https://github.com/qinyin233/mcp-cloud-bridge.git dot-bridge-1.5.2
-cd dot-bridge-1.5.2
+git clone --branch v1.5.3 https://github.com/qinyin233/mcp-cloud-bridge.git dot-bridge-mcp-1.5.3
+cd dot-bridge-mcp-1.5.3
 node --version
 npm pkg get name version
 npm test
 ```
 
-云端联动还需自己管理的 Cloudflare 区域、一个专用主机名、`cloudflared` 和支持 MCP Events、签名 HTTPS 回调及原生子代理的 Dot 账户。默认要求 `gpt-6.2-astra` 和 `max`，请先确认运行环境能满足。能够调用远程 MCP 工具不代表具备事件唤醒能力。
+云端联动还需自己管理的 Cloudflare 区域、一个专用主机名、`cloudflared` 和支持 MCP Events、签名 HTTPS 回调及原生子代理的 Dot 账户。请[选择云端支持的模型和推理强度](#指定模型和推理强度)。能够调用远程 MCP 工具不代表具备事件唤醒能力。
 
 ### 2. 接入本机 Codex
 
@@ -154,6 +158,28 @@ cloudflared tunnel route dns dot-bridge bridge.example.com
 ```
 
 将返回的 `task_id` 和 `wait_seconds: 60` 交给 `dot_result`，未结束时继续等待。检查 `status: completed`、`policy_ok: true`、实际模型、推理强度、`submitted_by` 和 `raw_result` 中的原文 `DOT_OK`。未配置验收条件时 `verification_ok: null` 属正常情况。这次测试覆盖创建和交卷，控制事件与运行中取消还需用独立的临时任务验证。
+
+## 指定模型和推理强度
+
+例如，用户要求“用 6.2 Sol max”时，主代理应将两个字段直接传给 `dot_dispatch`。仅在提示词中写模型名不会改变执行约定。下例假设主代理拥有完整权限，派发一个不挂载工作区的只读任务。
+
+```json
+{
+  "caller_mode": "full",
+  "mode": "readonly",
+  "model": "gpt-6.2-sol",
+  "reasoning_effort": "max",
+  "prompt": "计算 79 × 83 + 17。"
+}
+```
+
+| 调用 | 每个字段如何取值 |
+|---|---|
+| `dot_dispatch` | 显式参数优先。省略时使用配置中的默认值，Dot 初始配置为 `gpt-6.2-astra` 和 `max`。 |
+| `dot_dispatch_group` | 顶层设置整组默认值。每个成员可单独覆盖 `model`、`reasoning_effort` 或同时覆盖两项。 |
+| `dot_followup` | 省略的字段继承父任务设置。需要换代理时用 `continuation_mode="fresh"`。若要求 `require_reuse` 而原代理无法满足新设置，应报告失败。 |
+
+派发后核对 `required_model` 和 `required_effort`。云端须遵循 `execution_contract.required_model` 和 `execution_contract.required_reasoning_effort`，无法满足时应明确报错。交卷后用 `dot_result` 核对 `actual_model`、`actual_effort`。任务显示 `completed` 时也可能出现 `policy_ok=false`，此时应先查看 `policy_warning`。字段匹配能确认云端报告与要求一致，无法独立证明平台底层运行的模型。
 
 ## 代理操作指南
 

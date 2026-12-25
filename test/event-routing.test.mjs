@@ -72,6 +72,62 @@ async function setup(t) {
   return { store, local, remote, rpc, events, subscribe, send, use };
 }
 
+test('explicit model and effort reach the signed event, claim, result and subsequent turns', async t => {
+  const { send, use, subscribe, events } = await setup(t);
+  await subscribe('created');
+  const sol = 'gpt-6.2-sol';
+  const first = await send('dispatch', { prompt: 'calculate', model: sol, reasoning_effort: 'high' });
+  const claim = async (task, model, effort) => {
+    assert.deepEqual([task.required_model, task.required_effort], [model, effort]);
+    const data = events.find(e => e.data.task_id === task.task_id)?.data;
+    assert.deepEqual([data.required_model, data.required_effort], [model, effort]);
+    const { execution_contract: contract, submit_token } = await use('get_local_task', {
+      task_id: task.task_id, claim_id: key(),
+    });
+    assert.deepEqual([contract.required_model, contract.required_reasoning_effort], [model, effort]);
+    assert.equal(contract.forbid_silent_downgrade, true);
+    return { task_id: task.task_id, submit_token };
+  };
+  const finish = (auth, actual_model, actual_effort) => use('submit_task_result', {
+    ...auth, status: 'completed', raw_result: 'done', actual_model, actual_effort,
+    submitted_by: 'subagent', subagent_name: '/root/test_worker', reused_subagent: false,
+  });
+  const firstAuth = await claim(first, sol, 'high');
+  assert.equal((await finish(firstAuth, sol, 'high')).policy_ok, true);
+  const follow = await send('followup', {
+    parent_task_id: first.task_id, prompt: 'continue', reasoning_effort: 'max', continuation_mode: 'fresh',
+  });
+  const followAuth = await claim(follow, sol, 'max');
+  assert.equal((await finish(followAuth, sol, 'max')).policy_ok, true);
+  const next = await send('followup', {
+    parent_task_id: follow.task_id, prompt: 'switch', model: 'gpt-6.2-astra', continuation_mode: 'fresh',
+  });
+  const nextAuth = await claim(next, 'gpt-6.2-astra', 'max');
+  await finish(nextAuth, sol, 'low');
+  const result = await send('result', { task_id: next.task_id });
+  assert.equal(result.policy_ok, false);
+  assert.match(result.policy_warning, /Model mismatch/);
+  assert.match(result.policy_warning, /Reasoning effort mismatch/);
+});
+
+test('task group members can independently override the selected model and reasoning effort', async t => {
+  const { send, use } = await setup(t);
+  const { tasks } = await send('dispatch_group', {
+    model: 'gpt-6.2-sol', reasoning_effort: 'max',
+    tasks: [
+      { key: 'inherit', prompt: 'first' },
+      { key: 'model', prompt: 'second', model: 'gpt-6.2-astra' },
+      { key: 'effort', prompt: 'third', reasoning_effort: 'medium' },
+    ],
+  });
+  const choices = [];
+  for (const { task_id } of tasks) {
+    const { execution_contract: c } = await use('get_local_task', { task_id, claim_id: key() });
+    choices.push([c.required_model, c.required_reasoning_effort]);
+  }
+  assert.deepEqual(choices, [['gpt-6.2-sol', 'max'], ['gpt-6.2-astra', 'max'], ['gpt-6.2-sol', 'medium']]);
+});
+
 test('dispatcher and worker identify their roles and advertise disjoint tools', async (t) => {
   const { local, remote, rpc } = await setup(t);
   const main = await rpc(local, 'initialize');
