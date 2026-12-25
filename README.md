@@ -1,23 +1,15 @@
-# dot-bridge-mcp · 1.5.3
+# Dot Bridge MCP
 
-**English** | [简体中文](./README.zh-CN.md) · [Install](#quick-start) · [Choose a model](#choose-a-model-and-reasoning-effort) · [Upgrade from v1.2.2](#upgrade-from-v122) · [Agent guide](#agent-guide) · [Local skill](./skills/dot-subagents/SKILL.md) · [Cloud subscription prompt](./docs/cloud-agent-prompt.md) · [Security](./SECURITY.md)
+**English** | [简体中文](./README.zh-CN.md) · [Quick start](#quick-start) · [First task](#5-bind-dot-and-send-a-first-task) · [Choose a model](#choose-a-model-and-reasoning-effort) · [Agent guide](#agent-guide) · [Local skill](./skills/dot-subagents/SKILL.md) · [Cloud subscription prompt](./docs/cloud-agent-prompt.md) · [Security](./SECURITY.md)
 
-Delegate a task from local Codex or another MCP client to **ChatGPT Dot**. Dot uses a native subagent and returns its original reply, progress and verification evidence. The local service uses Node.js and SQLite with no third-party npm dependencies. The package is `dot-bridge-mcp`. The [GitHub repository](https://github.com/qinyin233/mcp-cloud-bridge) retains its original name.
+Delegate tasks from Codex or another local MCP client to native **ChatGPT Dot** subagents. For each task, choose a model and reasoning effort, limit workspace access, track progress and review the result. You can also run a group of tasks in parallel and follow up with the same subagent.
 
-| Where the conversation runs | Connection | What it can do |
+| Agent | Connection | Responsibilities |
 |---|---|---|
-| Local main agent | `http://127.0.0.1:18765/agy/mcp` with its own Bearer token | Check `dot_subscriptions`, create work with `dot_dispatch` and read `dot_result`. Dispatch returns the new `task_id`. |
+| Local main agent | `http://127.0.0.1:18765/agy/mcp` with its own Bearer token | Check `dot_subscriptions`, create work with `dot_dispatch` and read `dot_result`. |
 | Cloud Dot | `https://bridge.example.com/dot/<bridgeSecret>/mcp` through a tunnel to port `18766` | Receive events, claim with `get_local_task`, work within the grant and call `submit_task_result`. |
 
-**Codex says it needs a task ID or cannot find the dispatch tool?** Search all connected servers for `dot_dispatch`, including names with a server prefix. Seeing only `get_local_task`, `workspace_*` and `submit_task_result` indicates that only the worker tools have been discovered. [Connect the local dispatcher](#2-connect-local-codex) and reload Codex. No existing task ID or separate dispatch CLI is needed. Never add the local Bearer token to the public connector.
-
-**[Version 1.5.3](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.5.3)** updates the local skill to honor the model and effort you select. If you already use the 1.5.2 source, update any installed copy of the [skill](./skills/dot-subagents/SKILL.md) and review the [cloud instructions](./docs/cloud-agent-prompt.md). Keep your existing configuration and subscriptions.
-
-## Upgrade from v1.2.2
-
-**Use a fresh directory.** Version 1.2.2 used different routes, client registrations, provider settings and subscription identities. Its configuration and subscriptions are incompatible with this setup. Preserve the running directory, client settings and database. Do not extract over the old install or point the new process at its database. Finish or cancel active work and verify process shutdown before reusing ports. To test side by side, isolate both ports, client profile, database, tunnel and hostname. Check environment overrides such as `DOT_BRIDGE_CONFIG` and `DOT_BRIDGE_DB` first.
-
-Follow the installation below to generate new credentials, review grants, configure fresh ingress and WAF rules and subscribe again. Refresh both tool lists. Verify the first task before retiring the old deployment and its credentials.
+**Your first task starts locally.** Call `dot_dispatch` to get a new `task_id`. If your client asks for an ID or only shows `get_local_task` and `workspace_*`, search all connected servers for `dot_dispatch`, including tools with a server prefix. If it is missing, [connect the local dispatcher](#2-connect-local-codex) and reload the client. Keep the local Bearer token out of the public connector.
 
 ## How it works
 
@@ -37,7 +29,7 @@ flowchart LR
 
 ### 1. Test a clean copy
 
-Use **Node.js 22.22.1 or later**, npm and Git on Windows, Linux or macOS. On Windows install PowerShell 7 (`pwsh`). Run the commands from a new, private working directory. Check the reported package and version against this guide. There is no build or dependency install step.
+Dot Bridge MCP runs on Windows, Linux and macOS with **Node.js 22.22.1 or later**, npm and Git. Windows also requires PowerShell 7 (`pwsh`). The bridge uses the SQLite module built into Node.js and has no third-party npm dependencies. Run the commands below in a private directory. Check that the package name is `dot-bridge-mcp` and the version is `1.5.3`.
 
 Download `dot-bridge-mcp-1.5.3.zip` or `dot-bridge-mcp-1.5.3.tar.gz` from [GitHub Releases](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.5.3). Compare the archive's SHA-256 digest with `SHA256SUMS.txt` and extract it. If you downloaded an archive, skip the `git clone` line and start with `cd`.
 
@@ -61,7 +53,7 @@ npm run check-codex
 npm start
 ```
 
-`setup-codex` initializes a missing `config.json` from [the template](./config.example.json), generates credentials and registers the local HTTP server with its own Authorization header in `CODEX_HOME/config.toml` (default `~/.codex/config.toml`). It reuses a matching unambiguous alias or creates `[mcp_servers.dot-bridge]`. It may tighten permissions on the entire settings file. Back up settings privately. For an isolated migration, set the profile and ports before setup. Keep `DOT_BRIDGE_CONFIG`, `DOT_BRIDGE_LOCAL_PORT` and other overrides consistent between commands and processes.
+`setup-codex` initializes a missing `config.json` from [the template](./config.example.json), generates credentials and registers the local HTTP server with its own Authorization header in `CODEX_HOME/config.toml` (default `~/.codex/config.toml`). It reuses a matching unambiguous alias or creates `[mcp_servers.dot-bridge]`. It may tighten permissions on the entire settings file. Back up settings privately. If you run multiple instances, give each its own client profile, ports, configuration, database, tunnel and hostname. Keep `DOT_BRIDGE_CONFIG`, `DOT_BRIDGE_LOCAL_PORT` and other overrides consistent between commands and processes.
 
 `check-codex` checks files only. Leave `npm start` running in the foreground. It starts the bridge alone. In a second terminal in the same directory with the same environment, run the live check.
 
@@ -74,7 +66,7 @@ Look for `dot-bridge-local OK`, `dot_dispatch` and `dot_subscriptions`. The prob
 | Symptom | Next check |
 |---|---|
 | Setup reports an ambiguous, disabled or conflicting entry | Check the active profile. Keep one enabled local registration with the correct URL. Resolve any existing header or tool filter deliberately. Rename a conflicting worker registration first. Keep the local token off the remote URL. |
-| Configuration passes but the live probe fails | Verify the running instance, profile, local port and config file. Restart after changing credentials. Check for an older process on the port. |
+| Configuration passes but the live probe fails | Verify the running instance, profile, local port and config file. Restart after changing credentials. Check for another process on the port. |
 | Live probe passes but the conversation only sees worker tools | Reload the client's MCP configuration, inspect any disabled tools or workspace restrictions and open a fresh conversation. A successful server check cannot reload an existing conversation. |
 | No task wakes up | Check `dot_subscriptions` for the task's provider and channel, then inspect `dot_status`. Follow the [event guide](#routing-three-events) before retrying. |
 
@@ -82,7 +74,7 @@ The optional [dot-subagents skill](./skills/dot-subagents/SKILL.md) teaches the 
 
 ### Other local clients
 
-For clients using `mcpServers`, merge the entry below into existing settings. Leave headers out for setup. VS Code uses `servers`. For a first install without Codex, the general setup command can also initialize `config.json`.
+For clients using `mcpServers`, merge the entry below into existing settings. Leave headers out for setup. VS Code uses `servers`. If you are setting up without Codex, `npm run setup-auth` can initialize `config.json`.
 
 ```json
 {
@@ -201,13 +193,13 @@ The local agent dispatches work, guides it and checks the result. The cloud work
 
 On the cloud side, discover events via `events/list`. Use a separate `events/subscribe` call per event for the same provider and `channel` filter. Omitting the channel matches all channels. Avoid overlapping subscriptions. Renew each before its `refreshBefore`.
 
-Before dispatch, call `dot_subscriptions` for the intended `provider` and `channel`. Omitting both checks the default provider for a task without a channel. Read the effective count for each event in `coverage.events` and follow `coverage.guidance`. The global `active_count` can include unrelated subscriptions. On versions without `coverage`, check `principal`, `event_name`, `arguments.channel`, `active` and `refresh_before` on each entry in `subscriptions`. Zero matches means no wake-up for that event. Multiple matches can duplicate notifications.
+Before dispatch, call `dot_subscriptions` for the intended `provider` and `channel`. Omitting both checks the default provider for a task without a channel. Read the effective count for each event in `coverage.events` and follow `coverage.guidance`. The global `active_count` can include unrelated subscriptions. If the response omits `coverage`, check `principal`, `event_name`, `arguments.channel`, `active` and `refresh_before` on each entry in `subscriptions`. Zero matches means no wake-up for that event. Multiple matches can duplicate notifications.
 
 - **`local_task.created`** wakes a new task or turn. Deduplicate by provider and `task_id`. Save a private random `claim_id` before claiming and reuse it on network retries. Route duplicates to the existing worker. If the creation subscription is missing, restore it and check `dot_status`. Use `dot_redeliver` only for an admitted, unclaimed task once delivery has finished. It retries creation only.
 - **`local_task.control`** prompts the existing worker to fetch updates. If it arrives before creation, read updates at claim. Even when notifications are missing or delayed, poll `get_task_control` at milestones, before writes and before submission. Follow the returned `paused` state and ordered messages. Pause and resume notifications can arrive out of order.
 - **`local_task.cancelled`** asks the cloud to stop the matching turn. Remember closed task IDs and ignore late notifications. Cancellation before admission, dependency failure and claim expiry can pass without a callback. Check the local status and result. There is no separate completion event.
 
-**Claim retries.** Start with `get_local_task(task_id, claim_id)` and reuse the same private key on retries. Once claimed, an active task also accepts `get_local_task(task_id, submit_token)` for rereads. Never send both credentials together. Older clients can still claim once with only the task ID.
+**Claim retries.** Start with `get_local_task(task_id, claim_id)` and reuse the same private key on retries. Once claimed, an active task also accepts `get_local_task(task_id, submit_token)` for rereads. Never send both credentials together. Claiming with only a task ID works once and leaves no retry key if the response is lost.
 
 During a test run the local agent pauses work, adds an attachment and resumes. Even if the resume notification arrives first, wake only the original worker. Call `get_task_control(task_id, submit_token)` and process its top-level `messages` and attached media in order. Other tools can return the same fields under `task_control`. After processing a page, pass its non-null `ack_through` as `ack_control_id` on the next poll or `update_task_progress`. Continue while `more` is true. Never substitute the notification's `control_id` or `latest_id`. The local agent checks `acknowledged` in `dot_progress`. Webhook delivery alone does not confirm processing.
 
@@ -222,7 +214,7 @@ During a test run the local agent pauses work, adds an attachment and resumes. E
 | `stopped` | The tracked commands closed and the process tree termination requests succeeded. See `commands_stopped_at` for the confirmation time. |
 | `unconfirmed` | Check again and verify local processes before reusing the workspace. A late confirmation can still arrive. |
 
-The bridge reports `unconfirmed` if shutdown takes longer than five seconds or confirmation is unavailable, including for older records. `commands_targeted` and the legacy `killed_processes` count commands targeted for termination. Verify cloud interruption separately.
+The bridge reports `unconfirmed` if shutdown takes longer than five seconds or confirmation is unavailable. `commands_targeted` and `killed_processes` both count commands targeted for termination. Verify cloud interruption separately.
 
 ## Delegating permissions
 
@@ -234,7 +226,7 @@ The local main agent sets the top-level `caller_mode` on every `dot_dispatch`, `
 | Write access confined to the workspace | `write` | Read and edit files |
 | Unrestricted, unsandboxed access | `full` | Read, edit and run commands if enabled by policy |
 
-Honor narrower user instructions with `mode` on a task or group member. Setting `write_subdir` disables automatic shell access. Without `caller_mode` or an explicit grant, new tasks default to read-only and followups inherit prior permissions. Older clients can send the effective `mode` directly.
+Honor narrower user instructions with `mode` on a task or group member. Setting `write_subdir` disables automatic shell access. Without `caller_mode` or an explicit grant, new tasks default to read-only and followups inherit prior permissions. Clients without `caller_mode` can pass the effective `mode` directly.
 
 **Commands run with the bridge account's OS permissions.** A worktree or snapshot separates edits. It does not confine a process to that copy. Use only trusted workspaces and workers for command execution.
 
@@ -354,9 +346,9 @@ For control retries, repeat the same `idempotency_key` and request. If `ack_cont
 
 ## Task claims and maintenance
 
-- Claim once per task. Pass a fresh private random `claim_id` (16–128 letters, digits, underscores or hyphens) to `get_local_task` and reuse it on transport retries. After success, the task's `submit_token` also authorizes a reread. Send duplicate notifications to the same worker. Legacy callers can omit the key on initial claim. If the response is lost without a key, cancel and dispatch again locally.
+- Claim once per task. Pass a fresh private random `claim_id` (16–128 letters, digits, underscores or hyphens) to `get_local_task` and reuse it on transport retries. After success, the task's `submit_token` also authorizes a reread. Send duplicate notifications to the same worker. If you claimed with only a task ID and lost the response, cancel the task locally and dispatch again.
 - An admitted, unclaimed task expires 1800 seconds after delivery attempts finish. Inspect `claim_deadline`. Redelivery of an unclaimed task renews the deadline. Pausing suspends expiry and resuming renews it. The scheduler checks at intervals of up to 30 seconds and cancels overdue tasks to release capacity. Claimed or running tasks are exempt. Set `unclaimedTaskTimeoutSeconds` to 1–604800 or 0 to disable.
-- Edits require UTF-8. Deletion requires a current write receipt, so old records or externally modified files cannot justify deletion. Redispatch changed path attachments after reviewing the new contents. For long lines use the search hit's `byteOffset` as `start_byte`, then follow `nextStartLine` and `nextStartByte`.
+- Edits require UTF-8. To delete a file, the task must have created it and hold a write receipt matching its current contents. External edits invalidate the receipt. Redispatch changed path attachments after reviewing the new contents. For long lines use the search hit's `byteOffset` as `start_byte`, then follow `nextStartLine` and `nextStartByte`.
 - Run `npm run history -- --days 90` to preview database usage and eligible counts. Back up first. Adding `--apply` deletes eligible history, audit events and stale subscriptions. Connected active or recent sessions, branches, groups and retained copies are protected. Purging is manual. Each in-memory IP table holds up to `security.maxTrackedIps` addresses (default 8192).
 
 Use `attachments` on dispatch or followup to pass images, PDFs and audio. Default limits are 10 MiB per media file and 24 MiB per HTTP request body.

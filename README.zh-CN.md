@@ -1,23 +1,15 @@
-# dot-bridge-mcp · 1.5.3
+# Dot Bridge MCP
 
-[English](./README.md) | **简体中文** · [安装](#快速开始) · [选择模型](#指定模型和推理强度) · [从 v1.2.2 升级](#从-v122-升级) · [代理操作指南](#代理操作指南) · [主代理技能](./skills/dot-subagents/SKILL.md) · [云端订阅提示](./docs/cloud-agent-prompt.md) · [安全说明](./SECURITY.md)
+[English](./README.md) | **简体中文** · [快速开始](#快速开始) · [首个任务](#5-绑定-dot-并派发首个任务) · [选择模型](#指定模型和推理强度) · [代理操作指南](#代理操作指南) · [主代理技能](./skills/dot-subagents/SKILL.md) · [云端订阅提示](./docs/cloud-agent-prompt.md) · [安全说明](./SECURITY.md)
 
-本机 Codex 或其他 MCP 客户端可以把任务派给 **ChatGPT Dot**。Dot 使用原生子代理执行，返回原始答复、进度和验收证据。桥接服务运行在本机，使用 Node.js 内置 SQLite，无第三方 npm 依赖。软件包名为 `dot-bridge-mcp`，[GitHub 仓库](https://github.com/qinyin233/mcp-cloud-bridge)沿用原名。
+通过本机 Codex 或其他 MCP 客户端，把任务交给 **ChatGPT Dot** 的原生子代理执行。你可以为每个任务指定模型和推理强度，限定工作区权限，再查看进度和验收结果。你还可以并行派发多个任务，或让同一个子代理继续下一轮。
 
-| 对话位置 | 接入地址 | 可以做什么 |
+| 代理 | 接入地址 | 职责 |
 |---|---|---|
-| 本地主代理 | `http://127.0.0.1:18765/agy/mcp`，使用独立的 Bearer 令牌 | 用 `dot_subscriptions` 检查订阅，`dot_dispatch` 创建任务，`dot_result` 取结果。新 `task_id` 由派发调用返回。 |
+| 本地主代理 | `http://127.0.0.1:18765/agy/mcp`，使用独立的 Bearer 令牌 | 用 `dot_subscriptions` 检查订阅，`dot_dispatch` 创建任务，`dot_result` 取结果。 |
 | 云端 Dot | `https://bridge.example.com/dot/<bridgeSecret>/mcp`，隧道转到 `18766` | 接收事件，调用 `get_local_task` 领取任务，按授权执行，最后调用 `submit_task_result`。 |
 
-**Codex 提示“没有任务 ID”或“找不到派发接口”？** 先从全部已连接的服务搜索 `dot_dispatch`，包括带服务名前缀的工具。只发现 `get_local_task`、`workspace_*` 和 `submit_task_result` 时，当前可见的只有云端执行工具。先[接入本机派发端](#2-接入本机-codex)，再重新加载 Codex。新派发无需用户提供任务 ID，也无需单独的派发 CLI。切勿把本地 Bearer 令牌填入公网连接器。
-
-**[1.5.3 版](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.5.3)** 更新了本地主代理技能，派发时优先采用你指定的模型和推理强度。正在使用 1.5.2 源码的用户，请更新已安装的[技能副本](./skills/dot-subagents/SKILL.md)，并核对[云端执行指令](./docs/cloud-agent-prompt.md)。已有配置与订阅可继续使用。
-
-## 从 v1.2.2 升级
-
-**另建目录安装。** v1.2.2 的接口路径、客户端注册、提供方配置和订阅身份都已变更，旧配置与订阅不能直接复用。保留原运行目录、客户端配置与数据库，禁止覆盖解压或让新实例连接旧数据库。复用端口前先完成或取消旧任务，确认相关进程已退出。并行试用时请分别隔离两个端口、客户端配置、数据库、隧道和主机名，检查 `DOT_BRIDGE_CONFIG`、`DOT_BRIDGE_DB` 等环境变量的覆盖值。
-
-按下文重新生成凭据、核对授权、配置隧道和 WAF 并重新订阅，刷新两端工具清单。新实例的首个任务通过后，再停用旧部署并撤销旧凭据。
+**从本机派发第一个任务。** 调用 `dot_dispatch` 即可获得新的 `task_id`。如果客户端要求你提供任务 ID，或只能看到 `get_local_task`、`workspace_*` 等工具，请在所有已连接的服务中搜索 `dot_dispatch`，包括带服务名前缀的工具。找不到时，先[接入本机派发端](#2-接入本机-codex)，再重新加载客户端。切勿把本地 Bearer 令牌填入公网连接器。
 
 ## 工作原理
 
@@ -37,7 +29,7 @@ flowchart LR
 
 ### 1. 在新目录测试源码
 
-Windows、Linux、macOS 均需 **Node.js 22.22.1 或更高版本**、npm 和 Git。Windows 请安装 PowerShell 7（`pwsh`）。在只有自己可访问的新目录下运行以下命令，确认输出的包名和版本与本文一致。无需安装第三方 npm 依赖或构建。
+Dot Bridge MCP 支持 Windows、Linux 和 macOS。请准备 **Node.js 22.22.1 或更高版本**、npm 和 Git。Windows 还需要 PowerShell 7（`pwsh`）。桥接服务使用 Node.js 内置的 SQLite，无第三方 npm 依赖。在只有自己可访问的目录下运行以下命令，确认输出的包名为 `dot-bridge-mcp`，版本为 `1.5.3`。
 
 可从 [GitHub Releases](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.5.3) 下载 `dot-bridge-mcp-1.5.3.zip` 或 `dot-bridge-mcp-1.5.3.tar.gz`。对照 `SHA256SUMS.txt` 核对压缩包的 SHA-256 值后解压。使用压缩包时跳过第一行 `git clone`，从 `cd` 开始执行。
 
@@ -61,7 +53,7 @@ npm run check-codex
 npm start
 ```
 
-`setup-codex` 在缺少 `config.json` 时从[模板](./config.example.json)初始化，生成凭据，并在 `CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）注册本机 HTTP 服务和独立认证头。已有唯一匹配的别名会复用，缺失时创建 `[mcp_servers.dot-bridge]`。脚本可能收紧整份配置文件的权限，请先私下备份。并行迁移时先选择独立的配置环境和端口。多个终端及服务进程的 `DOT_BRIDGE_CONFIG`、`DOT_BRIDGE_LOCAL_PORT` 等覆盖值要一致。
+`setup-codex` 在缺少 `config.json` 时从[模板](./config.example.json)初始化，生成凭据，并在 `CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）注册本机 HTTP 服务和独立认证头。已有唯一匹配的别名会复用，缺失时创建 `[mcp_servers.dot-bridge]`。脚本可能收紧整份配置文件的权限，请先私下备份。并行运行多个实例时，请为每个实例分别配置客户端环境、端口、配置文件、数据库、隧道和主机名。多个终端及服务进程的 `DOT_BRIDGE_CONFIG`、`DOT_BRIDGE_LOCAL_PORT` 等覆盖值要一致。
 
 `check-codex` 只核对文件。保留运行 `npm start` 的终端，它仅在前台运行桥接服务。另开一个终端，在同一项目目录、相同环境下执行以下检查。
 
@@ -74,7 +66,7 @@ npm run check-codex -- --live
 | 现象 | 排查方法 |
 |---|---|
 | 提示注册项有歧义、被禁用或冲突 | 核对当前配置，保留一个已启用且地址正确的本机注册项。人工核对已有认证头及工具过滤规则。若同名条目指向云端，请先改名，切勿把本地令牌发给公网。 |
-| 静态配置正确，实时检查失败 | 核对进程、配置文件、端口和客户端环境，排查旧实例占用端口。凭据变更后重启桥接服务。 |
+| 静态配置正确，实时检查失败 | 核对进程、配置文件、端口和客户端环境，检查是否有其他进程占用端口。凭据变更后重启桥接服务。 |
 | 实时检查成功，对话仍只有领取工具 | 重新加载客户端 MCP 配置，检查工具禁用或工作区限制，再新开会话。服务端检查不能刷新已有对话。 |
 | 派发后 Dot 没有醒来 | 先用 `dot_subscriptions` 核对提供方与频道，再看 `dot_status`，按[事件指南](#三种事件如何配合)决定是否重投。 |
 
@@ -82,7 +74,7 @@ npm run check-codex -- --live
 
 ### 其他本地客户端
 
-使用 `mcpServers` 的客户端可将下方条目合并到已有配置，先不填认证头。VS Code 使用 `servers`。首次安装不使用 Codex 时，通用初始化脚本也可生成 `config.json`。
+使用 `mcpServers` 的客户端可将下方条目合并到已有配置，先不填认证头。VS Code 使用 `servers`。不使用 Codex 时，可通过 `npm run setup-auth` 生成 `config.json`。
 
 ```json
 {
@@ -201,13 +193,13 @@ cloudflared tunnel route dns dot-bridge bridge.example.com
 
 云端先用 `events/list` 查看事件，再按提供方逐个调用 `events/subscribe`，三种事件使用相同的 `channel` 过滤条件。省略频道表示接收所有频道，避免与单频道订阅重叠。按每条订阅返回的 `refreshBefore` 提前续订。
 
-派发前用 `dot_subscriptions` 检查目标 `provider` 和 `channel`，省略时使用默认提供方和无频道任务。查看 `coverage.events` 中每种事件的有效匹配数及 `coverage.guidance`，不要只看全局 `active_count`。旧版缺少 `coverage` 时，逐条核对 `subscriptions` 的 `principal`、`event_name`、`arguments.channel`、`active` 和 `refresh_before`。数量为零说明该事件无法通过当前订阅送达，多个匹配可能重复通知。
+派发前用 `dot_subscriptions` 检查目标 `provider` 和 `channel`，省略时使用默认提供方和无频道任务。查看 `coverage.events` 中每种事件的有效匹配数及 `coverage.guidance`，不要只看全局 `active_count`。若返回结果缺少 `coverage` 时，逐条核对 `subscriptions` 的 `principal`、`event_name`、`arguments.channel`、`active` 和 `refresh_before`。数量为零说明该事件无法通过当前订阅送达，多个匹配可能重复通知。
 
 - **`local_task.created`** 唤醒新任务或新一轮。按提供方和 `task_id` 去重。首次领取前保存私有随机 `claim_id`，网络重试沿用原值。已领取的重复通知交给原代理。缺少创建订阅时，先恢复订阅，再查 `dot_status`。只有已准入、投递已结束且尚未领取的任务可以用 `dot_redeliver` 补投创建通知。
 - **`local_task.control`** 提醒已有工作者读取指令。若早于创建通知到达，等领取时再读。即使没有该订阅或通知迟到，也要在阶段切换、写入前和交卷前调用 `get_task_control`。以返回的 `paused` 和有序消息为准，避免按通知到达顺序执行暂停或恢复。
 - **`local_task.cancelled`** 提醒云端停止对应轮次。记住已终止的任务 ID，忽略随后到达的旧通知。等待调度时取消、依赖失败或未领取过期可能没有回调。本地以状态和结果为准，没有独立的完成事件。
 
-**领取与重试**　首次传 `task_id` 和本轮私有 `claim_id`，重试沿用原键。已领取的活跃任务也可用本轮 `submit_token` 重读。不要同时传入两种凭据。旧客户端仍可只传任务 ID 首次领取。
+**领取与重试**　首次传 `task_id` 和本轮私有 `claim_id`，重试沿用原键。已领取的活跃任务也可用本轮 `submit_token` 重读。不要同时传入两种凭据。首次领取若只传任务 ID，响应丢失后就无法重试。
 
 测试运行中，主代理先要求暂停，再补交一份附件，最后恢复。即使最先收到恢复提醒，云端也只需唤醒原工作者。调用 `get_task_control(task_id, submit_token)`，按序处理顶层 `messages` 和附件。普通工具回复中的同类字段位于 `task_control` 下。处理完一页后，把该页非空的 `ack_through` 作为 `ack_control_id` 传给下一次轮询或 `update_task_progress`，有 `more` 就继续。不要用通知中的 `control_id` 或 `latest_id` 代替实际处理进度。主代理通过 `dot_progress` 检查 `acknowledged`，仅投递成功无法证明指令已处理。
 
@@ -222,7 +214,7 @@ cloudflared tunnel route dns dot-bridge bridge.example.com
 | `stopped` | 登记的命令均已关闭，终止进程树的请求成功。确认时间见 `commands_stopped_at`。 |
 | `unconfirmed` | 复查状态，核实本机进程后再复用目录。后续收到确认时，状态仍可更新。 |
 
-停止超过 5 秒或缺少确认记录时会显示 `unconfirmed`，包括无法核实的旧记录。`commands_targeted` 和旧字段 `killed_processes` 统计收到停止请求的命令数。云端代理是否已中断需要单独核实。
+停止超过 5 秒或缺少确认记录时会显示 `unconfirmed`。`commands_targeted` 和 `killed_processes` 都统计收到停止请求的命令数。云端代理是否已中断需要单独核实。
 
 ## 主代理如何授权
 
@@ -234,7 +226,7 @@ cloudflared tunnel route dns dot-bridge bridge.example.com
 | 仅能在工作区内写入 | `write` | 读取和编辑文件 |
 | 无沙箱且完全访问 | `full` | 按服务端配置读写文件并运行命令 |
 
-用户明确要求限制权限时，用单任务或组内成员的 `mode` 收窄。指定 `write_subdir` 后不会自动授予命令权限。未传 `caller_mode` 且未显式授权时，新任务默认只读，续接任务沿用上次权限。旧客户端可以直接传入等效的 `mode`。
+用户明确要求限制权限时，用单任务或组内成员的 `mode` 收窄。指定 `write_subdir` 后不会自动授予命令权限。未传 `caller_mode` 且未显式授权时，新任务默认只读，续接任务沿用上次权限。客户端不支持 `caller_mode` 时，可直接传入等效的 `mode`。
 
 **命令以桥接服务账户的系统权限运行。** 工作树或快照能将编辑内容与原目录分开，无法把进程限制在副本内。只向可信代理和可信工作区开放命令执行权限。
 
@@ -305,7 +297,7 @@ cloudflared tunnel route dns dot-bridge bridge.example.com
 
 云端处理流程见[云端代理指令](./docs/cloud-agent-prompt.md)。请在写入或启动新命令前处理并确认 `steer`，交卷前处理并确认全部待办。
 
-控制操作重试时沿用相同的 `idempotency_key` 和请求内容。旧客户端缺少 `ack_control_id` 时，先读取指令和附件，再用 `update_task_progress` 发送 `note`，格式为 `ACK 8 已理解`，其中 8 换为本次已处理的 `ack_through`。若还缺少 `get_task_control`，可用原 `claim_id` 或已获 `submit_token` 重读 `get_local_task`。两者都不能传时请刷新云端工具列表。
+控制操作重试时沿用相同的 `idempotency_key` 和请求内容。客户端缺少 `ack_control_id` 时，先读取指令和附件，再用 `update_task_progress` 发送 `note`，格式为 `ACK 8 已理解`，其中 8 换为本次已处理的 `ack_through`。若还缺少 `get_task_control`，可用原 `claim_id` 或已获 `submit_token` 重读 `get_local_task`。两者都不能传时请刷新云端工具列表。
 
 查询进度时，把 `dot_progress` 返回的 `next_id` 作为下次的 `after_id`，单次最长等待 30 秒。工作区暂停期间仍可查看和停止后台作业。
 
@@ -335,9 +327,9 @@ Dot 使用 `bridgeSecret`，始终启用且默认选中，对应订阅身份为 
 
 ## 任务领取和维护
 
-- 同一个任务只由一个工作者领取。首次调用 `get_local_task` 时应携带新生成的私有随机 `claim_id`（16–128 位字母、数字、下划线或连字符）。网络重试沿用它，成功后可改用本任务的 `submit_token` 重读。重复通知交给原工作者。旧客户端首次可只传任务 ID，丢失响应且没有重试标识时须由本地端取消后重新派发。
+- 同一个任务只由一个工作者领取。首次调用 `get_local_task` 时应携带新生成的私有随机 `claim_id`（16–128 位字母、数字、下划线或连字符）。网络重试沿用它，成功后可改用本任务的 `submit_token` 重读。重复通知交给原工作者。若首次领取仅传了任务 ID 且响应丢失，请在本机取消任务后重新派发。
 - 已获名额但尚未领取的任务，在投递尝试结束后默认可领取 1800 秒。通过 `claim_deadline` 查看截止时间。仅在未领取时用 `dot_redeliver` 重新投递并续期。暂停时不回收，恢复时重新计时，检查间隔最多 30 秒。过期取消任务并释放名额，已领取和正在执行的任务不受影响。`unclaimedTaskTimeoutSeconds` 可设 1–604800 秒，设 0 关闭。
-- 文本编辑要求 UTF-8，任务创建的文件被其他操作改写后拒绝删除。旧历史没有文件版本凭据，不能据此删除。路径附件在派发后变更时，请确认新版再重新派发。长行用搜索结果的 `byteOffset` 配合 `start_byte` 定位，后续沿用 `nextStartLine` 与 `nextStartByte`。
+- 文本编辑要求 UTF-8。仅可删除当前任务创建且版本凭据仍匹配的文件。缺少凭据或文件被其他操作改写时，删除请求会被拒绝。路径附件在派发后变更时，请确认新版再重新派发。长行用搜索结果的 `byteOffset` 配合 `start_byte` 定位，后续沿用 `nextStartLine` 与 `nextStartByte`。
 - `npm run history -- --days 90` 只预览数据库占用和可清理记录数。备份后显式追加 `--apply` 才会删除到期历史、旧审计事件和过期订阅。仍活跃或近期使用的关联会话、分支、任务组、未清理副本均保留。不会自动清理数据库。IP 限流表与认证失败表各自默认最多记录 8192 个地址，可调整 `security.maxTrackedIps`。
 
 可以在派发或续接时通过 `attachments` 传递图片、PDF 和音频。默认单个媒体文件上限为 10 MiB，HTTP 请求体上限为 24 MiB。
