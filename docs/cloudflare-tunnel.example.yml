@@ -1,20 +1,12 @@
-# Copy to cloudflared/config.yml (gitignored) and replace placeholders.
-# IMPORTANT: Forward ONLY the remotePort (default 18766) with exact provider+secret paths.
-# NEVER tunnel localPort (18765).
-
+# Copy to cloudflared/config.yml, keep it private and replace all placeholders.
+# Set credentials-file to the absolute path of the tunnel UUID's JSON file.
+# Replace REPLACE_WITH_BRIDGE_SECRET with config.json's bridgeSecret (64 hex characters).
+# Keep both anchors. Never forward localPort (18765) or a wildcard path.
 tunnel: YOUR_TUNNEL_UUID
-credentials-file: ./cloudflared/YOUR_TUNNEL_UUID.json
+credentials-file: "REPLACE_WITH_ABSOLUTE_CREDENTIALS_FILE"
 
 ingress:
-  # Add one exact ingress rule per enabled provider in config.json:
   - hostname: bridge.example.com
-    path: ^/provider_a/REPLACE_WITH_64_HEX_PROVIDER_A_SECRET/mcp$
+    path: ^/dot/REPLACE_WITH_BRIDGE_SECRET/mcp$
     service: http://127.0.0.1:18766
-
-  # Enable providers.provider_b.enabled in config.json before routing a second provider.
-  # - hostname: bridge.example.com
-  #   path: ^/provider_b/REPLACE_WITH_64_HEX_PROVIDER_B_SECRET/mcp$
-  #   service: http://127.0.0.1:18766
-
-  # Default catch-all returns 404 before reaching Node.js
   - service: http_status:404

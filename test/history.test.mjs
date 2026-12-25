@@ -6,7 +6,7 @@ import os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { BridgeStore } from '../src/db.mjs';
 import { manageHistory } from '../src/history.mjs';
-import { createLocalMcpHandler as makeLocal } from '../src/mcp-local.mjs';
+import { createAgyMcpHandler as makeLocal } from '../src/mcp-agy.mjs';
 
 test('retention previews without mutation and preserves live chains, groups and unmerged copies', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-history-'));
@@ -17,7 +17,7 @@ test('retention previews without mutation and preserves live chains, groups and 
     assert.equal(path.dirname(fs.realpathSync(dir)),fs.realpathSync(os.tmpdir()));
     fs.rmSync(dir,{recursive:true,force:true});
   });
-  const provider='lab';
+  const provider='dot';
   makeLocal({store, config:{allowedWorkspaceRoots:[dir],enabledProviders:new Map([[provider,true]]),defaultProvider:provider,providers:{[provider]:{}}}});
   const {db}=store;
   const before='2020-01-01T00:00:00.000Z';

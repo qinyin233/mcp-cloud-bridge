@@ -98,7 +98,7 @@ export function ipMatchesCidr(ipStr, cidrStr) {
   return (ipInt >> shift) === (netInt >> shift);
 }
 
-export class RemoteSecurityGuard {
+export class DotSecurityGuard {
   constructor(securityConfig = {}, store = null) {
     this.cfg = securityConfig;
     this.store = store;
@@ -161,7 +161,7 @@ export class RemoteSecurityGuard {
       }
     }
 
-    // 3. Optional CIDR allowlist (e.g. remote provider outbound IP ranges)
+    // 3. Optional CIDR allowlist (e.g. OpenAI outbound IP ranges)
     const cidrs = Array.isArray(this.cfg.allowedClientCidrs) ? this.cfg.allowedClientCidrs.filter(Boolean) : [];
     if (cidrs.length > 0) {
       const matched = cidrs.some((cidr) => ipMatchesCidr(clientIp, cidr));

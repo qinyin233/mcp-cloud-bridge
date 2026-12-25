@@ -18,8 +18,10 @@ foreach ($name in @('bridge', 'cloudflared')) {
 
 try {
   if (-not $bridgeProcessId) { throw 'No running bridge' }
-  $cfg = Get-Content -Raw -LiteralPath (Join-Path $projectRoot 'config.json') | ConvertFrom-Json
-  $port = [int]$cfg.localPort
+  $cfgPath = if ($env:DOT_BRIDGE_CONFIG) { $env:DOT_BRIDGE_CONFIG } else { Join-Path $projectRoot 'config.json' }
+  $cfg = Get-Content -Raw -LiteralPath $cfgPath -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+  $port = [int](@($env:DOT_BRIDGE_PORT, $env:DOT_BRIDGE_LOCAL_PORT, $cfg.localPort, $cfg.port, 18765) |
+    Where-Object { $_ } | Select-Object -First 1)
   # Do not forward a real MCP credential to a stale PID or an unrelated listener.
   $listener = Get-NetTCPConnection -State Listen -LocalAddress '127.0.0.1' -LocalPort $port -ErrorAction Stop
   $node = Get-CimInstance Win32_Process -Filter "ProcessId = $bridgeProcessId" -ErrorAction Stop

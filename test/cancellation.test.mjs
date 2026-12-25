@@ -5,10 +5,10 @@ import path from 'node:path';
 import test from 'node:test';
 import { BridgeStore } from '../src/db.mjs';
 import { backgroundJobsByTask, hasActiveCommands, shutdownCommands } from '../src/exec.mjs';
-import { createLocalMcpHandler as makeLocal } from '../src/mcp-local.mjs';
-import { createRemoteMcpHandler as makeRemote } from '../src/mcp-remote.mjs';
+import { createAgyMcpHandler as makeLocal } from '../src/mcp-agy.mjs';
+import { createDotMcpHandler as makeRemote } from '../src/mcp-dot.mjs';
 
-const provider = 'primary', prefix = 'bridge_';
+const provider = 'dot', prefix = 'dot_';
 
 function setup(t) {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-cancel-'));

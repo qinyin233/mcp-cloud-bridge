@@ -4,12 +4,12 @@ import { once } from 'node:events';
 import http from 'node:http';
 import test from 'node:test';
 import { BridgeStore } from '../src/db.mjs';
-import { createLocalMcpHandler } from '../src/mcp-local.mjs';
-import { createRemoteMcpHandler } from '../src/mcp-remote.mjs';
+import { createAgyMcpHandler } from '../src/mcp-agy.mjs';
+import { createDotMcpHandler } from '../src/mcp-dot.mjs';
 import { verifyStandardWebhookSignature } from '../src/webhooks.mjs';
 
-const prefix = 'bridge';
-const provider = 'lab';
+const prefix = 'dot';
+const provider = 'dot';
 const key = () => randomBytes(24).toString('hex');
 
 // Use the real RPC handlers and signed subscriptions, without loading any on-disk settings.
@@ -26,8 +26,8 @@ async function setup(t) {
     webhookMaxRetries: 0,
     security: {},
   };
-  const local = createLocalMcpHandler({ store, config });
-  const remote = createRemoteMcpHandler({ store, config });
+  const local = createAgyMcpHandler({ store, config });
+  const remote = createDotMcpHandler({ store, config });
   async function rpc(handler, method, params = {}) {
     const r = await handler({ jsonrpc: '2.0', id: 1, method, params }, { provider });
     assert.equal(r.error, undefined);
@@ -71,6 +71,47 @@ async function setup(t) {
     });
   return { store, local, remote, rpc, events, subscribe, send, use };
 }
+
+test('dispatcher and worker identify their roles and advertise disjoint tools', async (t) => {
+  const { local, remote, rpc } = await setup(t);
+  const main = await rpc(local, 'initialize');
+  const cloud = await rpc(remote, 'initialize');
+  assert.match(main.instructions, /^Local dispatcher.*dot_dispatch.*without a task_id/i);
+  assert.match(cloud.instructions, /^Remote worker.*cannot dispatch.*dot_dispatch/i);
+  assert.doesNotMatch(cloud.instructions, /127\.0\.0\.1|localhost|\/agy\/mcp/);
+
+  const tools = async handler => new Map((await rpc(handler, 'tools/list')).tools.map(tool => [tool.name, tool]));
+  const dispatcher = await tools(local);
+  const worker = await tools(remote);
+  for (const name of dispatcher.keys()) assert.ok(!worker.has(name), name);
+  for (const name of ['dot_dispatch', 'dot_dispatch_group', 'dot_subscriptions']) assert.ok(dispatcher.has(name), name);
+  for (const name of ['get_local_task', 'workspace_run_command', 'submit_task_result']) assert.ok(worker.has(name), name);
+  const dispatch = dispatcher.get('dot_dispatch');
+  assert.match(dispatch.description, /local dispatcher.*without a task_id/i);
+  assert.ok(!dispatch.inputSchema.required.includes('task_id'));
+  assert.match(worker.get('get_local_task').description, /remote worker.*cannot dispatch.*dot_dispatch/i);
+});
+
+test('wrong endpoint calls explain dispatch without exposing or changing tasks', async (t) => {
+  const { store, rpc, local, send, use } = await setup(t);
+  const hint = await use('dot_dispatch', { prompt: 'do not create' }, true);
+  assert.match(hint.error, /remote worker.*cannot dispatch.*dot_dispatch/i);
+  assert.equal(store.listTasks().length, 0);
+  const { task_id } = await send('dispatch', { prompt: 'unclaimed' });
+  for (const name of ['dot_dispatch', 'dot_dispatch_group', 'dot_followup', 'dot_subscriptions']) {
+    assert.deepEqual(await use(name, { task_id }, true), hint);
+    assert.deepEqual(await use(name, { task_id: 'missing' }, true), hint);
+  }
+  for (const name of ['get_local_task', 'workspace_run_command', 'submit_task_result']) {
+    const wrong = await rpc(local, 'tools/call', { name, arguments: { task_id } });
+    assert.equal(wrong.isError, true);
+    assert.match(JSON.parse(wrong.content[0].text).error, /local dispatcher.*dot_dispatch/i);
+    assert.match((await use(name, {}, true)).error, /local_task\.created.*dot_dispatch/i);
+    assert.equal((await use(name, { task_id: 'missing' }, true)).error, 'Task unavailable.');
+  }
+  assert.equal(store.listTasks().length, 1);
+  assert.equal(store.getTask(task_id).status, 'queued');
+});
 
 test('both MCP clients receive event routing and claim retry instructions on connection', async (t) => {
   const { local, remote, rpc } = await setup(t);

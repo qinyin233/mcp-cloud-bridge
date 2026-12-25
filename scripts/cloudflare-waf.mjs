@@ -3,18 +3,24 @@ import path from 'node:path';
 import { PROJECT_ROOT, loadConfig } from '../src/config.mjs';
 import { checkIdentities } from '../src/identity.mjs';
 import { buildRules } from '../src/waf.mjs';
+import { applySettings, readSettings } from './settings.mjs';
 
-const configPath = process.env.MCP_BRIDGE_CONFIG
-  ? path.resolve(process.env.MCP_BRIDGE_CONFIG)
+const configPath = process.env.DOT_BRIDGE_CONFIG
+  ? path.resolve(process.env.DOT_BRIDGE_CONFIG)
   : path.join(PROJECT_ROOT, 'config.json');
 
 const config = loadConfig({ configPath, skipPersistConfig: true });
 checkIdentities(config);
 const rules = buildRules(config);
 const outDir = path.join(PROJECT_ROOT, 'cloudflared');
-fs.mkdirSync(outDir, { recursive: true });
+fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
+if (!fs.lstatSync(outDir).isDirectory()) throw new Error('Expected a real cloudflared directory.');
 const preview = path.join(outDir, 'waf-rules.json');
-fs.writeFileSync(preview, JSON.stringify(rules, null, 2) + '\n', { mode: 0o600 });
+applySettings([{
+  file: preview,
+  before: fs.existsSync(preview) ? readSettings(preview) : null,
+  after: JSON.stringify(rules, null, 2) + '\n',
+}]);
 console.log('Generated cloudflared/waf-rules.json, lengths:', rules.map((r) => r.expression.length));
 if (!process.argv.includes('--apply')) process.exit(0);
 
@@ -48,7 +54,7 @@ if (!existing) {
   await api('', 'POST', { name: 'Custom rules', kind: 'zone', phase, rules });
 } else {
   const current = existing.rules || [];
-  const prefix = 'mcp-cloud-bridge ' + config.security.expectedPublicHost.toLowerCase() + ' ';
+  const prefix = 'dot-bridge ' + config.security.expectedPublicHost.toLowerCase() + ' ';
   const owned = current.filter((r) => r.description?.startsWith(prefix));
   if (
     owned.some((r) => r.action !== 'block' || !rules.some((x) => x.description === r.description)) ||

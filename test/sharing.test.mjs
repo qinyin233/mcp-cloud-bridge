@@ -6,9 +6,9 @@ import path from 'node:path';
 import { BridgeStore } from '../src/db.mjs';
 import { controlGate, includeControls, localControl, pollControl } from '../src/control.mjs';
 import { remoteSharingTools, runSharingTool, sharingSummary, sharingTools } from '../src/sharing.mjs';
-import { createLocalMcpHandler } from '../src/mcp-local.mjs';
-import { createRemoteMcpHandler } from '../src/mcp-remote.mjs';
-const prefix = 'bridge';
+import { createAgyMcpHandler as createLocalMcpHandler } from '../src/mcp-agy.mjs';
+import { createDotMcpHandler as createRemoteMcpHandler } from '../src/mcp-dot.mjs';
+const prefix = 'dot';
 
 function setup(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'group-sharing-'));

@@ -16,7 +16,7 @@ $grokRanges = @(foreach ($cluster in $grok.cloudAgents.PSObject.Properties) {
   if ($cluster.Value -isnot [array] -or !$cluster.Value.Count) { throw 'Invalid Grok cluster.' }
   $cluster.Value
 })
-$updates = [ordered]@{ openai = $openaiRanges; grok = @($grokRanges | Sort-Object -Unique) }
+$updates = [ordered]@{ dot = $openaiRanges; grok = @($grokRanges | Sort-Object -Unique) }
 foreach ($name in $updates.Keys) {
   $list = $updates[$name]
   if ($list.Count -lt 1 -or $list.Count -lt ($next[$name].Count / 2)) {

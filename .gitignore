@@ -1,4 +1,8 @@
 config.json
+.bridge-*.tmp
+.env
+.env.*
+!.env.example
 data/
 certs/
 bin/

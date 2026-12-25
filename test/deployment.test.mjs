@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { partition } from '../src/waf.mjs';
+import { createBridgeServer } from '../src/server.mjs';
+import { verifyController } from '../scripts/verify-controller.mjs';
 
 const project = path.resolve(import.meta.dirname, '..');
 const windows = process.platform === 'win32';
-const server = 'mcp-cloud-bridge';
-const localUrl = 'http://127.0.0.1:18765/local/mcp';
-const provider = 'provider_a';
-const secretOf = cfg => cfg.providers[provider].secret;
+const server = 'dot-bridge';
+const localUrl = 'http://127.0.0.1:18765/agy/mcp';
+const provider = 'dot';
+const secretOf = cfg => cfg.bridgeSecret;
 const windowsDir = 'deploy/windows';
 const read = file => fs.readFileSync(file, 'utf8');
 const json = file => JSON.parse(read(file));
@@ -31,13 +34,14 @@ function fixture(t) {
       continue;
     }
     for (const rel of fs.readdirSync(src, { recursive: true })) {
-      if (!/\.(?:mjs|ps1|sh)$/.test(rel)) continue;
+      if (!/\.(?:mjs|ps1|sh)$/.test(rel) && rel !== 'egress.json') continue;
       fs.mkdirSync(path.dirname(file(path.join(name, rel))), { recursive: true });
       fs.copyFileSync(path.join(src, rel), file(path.join(name, rel)));
     }
   }
   for (const name of ['.codex', 'data', 'cloudflared']) fs.mkdirSync(file(name));
-  const env = { ...process.env, HOME: dir, USERPROFILE: dir };
+  const env = { ...process.env, HOME: dir, USERPROFILE: dir, CODEX_HOME: file('.codex'),
+    APPDATA: file('AppData/Roaming'), XDG_CONFIG_HOME: file('.config') };
   for (const key of Object.keys(env)) if (/^(MCP|DOT)_BRIDGE_/.test(key)) delete env[key];
   const config = file('config.json'), client = file('.codex/config.toml'), tunnel = file('cloudflared/config.yml');
   const doc = json(file('config.example.json'));
@@ -46,11 +50,174 @@ function fixture(t) {
   doc.allowedWorkspaceRoots = [dir];
   fs.writeFileSync(config, JSON.stringify(doc));
   const run = (exe, args) => spawnSync(exe, args, { cwd: dir, env, windowsHide: true, timeout: 30000, encoding: 'utf8' });
-  const setup = (arg = '--install') => run(process.execPath, ['scripts/setup-auth.mjs', arg]);
+  const setup = (arg = '--install', ...args) => run(process.execPath, ['scripts/setup-auth.mjs', arg, ...args]);
   const rotate = () => run(process.execPath, ['scripts/rotate-secret.mjs']);
-  return { file, dir, setup, rotate, config, client, tunnel, run };
+  return { file, dir, setup, rotate, config, client, tunnel, run, env };
 }
 const ok = result => assert.equal(result.status, 0, result.stderr);
+
+test('first start without config creates an authenticated Dot listener and preserves credentials on restart', async t => {
+  const { config } = fixture(t);
+  fs.unlinkSync(config);
+  const options = { configPath: config, dbPath: ':memory:', localPort: 0, dotPort: 0, log() {} };
+  const first = createBridgeServer(options);
+  const { local } = await first.start();
+  try {
+    const saved = json(config);
+    assert.equal(first.config.createdConfigFile, true);
+    assert.ok(first.config.egress.dot.length);
+    assert.notEqual(saved.bridgeSecret, saved.localTokens.default);
+    await verifyController('http://127.0.0.1:' + local.port + '/agy/mcp', saved.localTokens.default);
+  } finally {
+    await first.stop();
+  }
+  const before = read(config);
+  const second = createBridgeServer(options);
+  await second.start();
+  try {
+    assert.equal(second.config.createdConfigFile, false);
+    assert.equal(read(config), before);
+  } finally {
+    await second.stop();
+  }
+});
+
+test('Codex check contacts the authenticated controller without creating tasks and a new dispatch needs no ID', async t => {
+  const { client, config, dir, env, setup } = fixture(t);
+  const worker = '[mcp_servers.cloud]\r\nurl = "https://other.invalid/mcp"\r\n';
+  fs.writeFileSync(client, worker + '[mcp_servers."desk"]\r\nurl = "' + localUrl + '"');
+  ok(setup('--install', '--client', 'codex'));
+  const saved = read(client);
+  assert.ok(saved.startsWith(worker));
+  assert.ok(!saved.includes('[mcp_servers.dot-bridge]'));
+  const bridge = createBridgeServer({ configPath: config, dbPath: ':memory:', localPort: 0, dotPort: 0, log() {} });
+  const { local, dot } = await bridge.start();
+  t.after(() => bridge.stop());
+  const url = 'http://127.0.0.1:' + local.port + '/agy/mcp';
+  env.DOT_BRIDGE_LOCAL_PORT = String(local.port);
+  fs.writeFileSync(client, saved.replace(localUrl, url));
+  const args = ['scripts/setup-auth.mjs', '--check', '--client', 'codex', '--live'];
+  const { stdout, stderr } = await promisify(execFile)(process.execPath, args, { cwd: dir, env, timeout: 30000 });
+  assert.match(stdout, /dot-bridge-local OK.*dot_dispatch.*dot_subscriptions/);
+  assert.doesNotMatch(stdout + stderr, /[a-f0-9]{64}/i);
+  assert.equal(bridge.store.listTasks().length, 0);
+  await assert.rejects(verifyController(url, '0'.repeat(64)), /authentication failed/);
+  await assert.rejects(verifyController('https://other.invalid/agy/mcp', 'unused'), /local Dot Bridge/);
+  const authorization = /Authorization = "([^"]+)"/.exec(saved)[1];
+  const call = async (target, name, params, headers) => {
+    const response = await fetch(target, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ id: 1, jsonrpc: '2.0', method: 'tools/call', params: { name, arguments: params } }),
+    });
+    assert.equal(response.status, 200);
+    const { result } = await response.json();
+    assert.ok(!result.isError);
+    return JSON.parse(result.content[0].text);
+  };
+  const { task_id } = await call(url, 'dot_dispatch', { prompt: 'local smoke', caller_mode: 'readonly' }, { authorization });
+  assert.ok(task_id);
+  const remote = 'http://127.0.0.1:' + dot.port + '/dot/' + json(config).bridgeSecret + '/mcp';
+  const claim = await call(remote, 'get_local_task', { task_id });
+  assert.equal(claim.prompt, 'local smoke');
+});
+
+test('explicit setup refuses disabled, ambiguous and conflicting entries without changing either file', t => {
+  const { config, client, setup } = fixture(t);
+  const before = read(config);
+  const entry = '[mcp_servers.dot-bridge]\nurl = "' + localUrl + '"\n';
+  for (const sample of [
+    entry + 'enabled = false',
+    entry + 'disabled_tools = ["dot_dispatch"]',
+    entry + 'enabled_tools = ["dot_dispatch"]',
+    entry + 'bearer_token_env_var = "UNRELATED"',
+    entry + '[mcp_servers.second]\nurl = "' + localUrl + '"',
+    entry.replace(localUrl, 'https://other.invalid/mcp'),
+    entry.replace('dot-bridge', 'dot-bridge.http_headers'),
+  ]) {
+    fs.writeFileSync(client, sample);
+    assert.equal(setup('--install', '--client', 'codex').status, 1);
+    assert.equal(read(config), before);
+    assert.equal(read(client), sample);
+  }
+});
+
+test('a worker connection alone does not pass local registration checks', t => {
+  const { client, config, setup } = fixture(t);
+  const worker = '[mcp_servers.cloud]\nurl = "https://other.invalid/mcp"\n';
+  fs.writeFileSync(client, worker);
+  const installed = setup();
+  ok(installed);
+  assert.equal(read(client), worker);
+  const snapshot = read(config);
+  for (const args of [[], ['--client', 'codex']]) {
+    const check = setup('--check', ...args);
+    assert.equal(check.status, 1, 'missing controller must not pass check');
+    assert.match(check.stderr, /setup-codex/);
+  }
+  assert.equal(read(client), worker);
+  assert.equal(read(config), snapshot);
+  assert.match(installed.stderr, /setup-codex/);
+});
+
+test('platform launcher starts a fresh installation, reports the running instance and stops it without a tunnel', async t => {
+  const { file, setup, run, env, config } = fixture(t);
+  fs.unlinkSync(config);
+  ok(setup('--install', '--client', 'codex'));
+  // Never bind the default ports of an existing installation on the test machine.
+  env.DOT_BRIDGE_LOCAL_PORT = '0';
+  env.DOT_BRIDGE_DOT_PORT = '0';
+  const invoke = action => {
+    if (!windows) return run('/bin/sh', ['deploy/unix/' + action + '-local.sh']);
+    const args = ['-NoProfile', '-NonInteractive', '-File', windowsDir + '/' + action + '-local.ps1'];
+    // Windows background processes may inherit pipe handles from a launcher.
+    if (action === 'start') return spawnSync('pwsh.exe', args, {
+      cwd: path.dirname(config), env, windowsHide: true, stdio: 'ignore', timeout: 30000,
+    });
+    return run('pwsh.exe', args);
+  };
+  try {
+    ok(invoke('start'));
+    const status = invoke('status');
+    ok(status);
+    assert.match(status.stdout, /bridge RUNNING/);
+    assert.match(status.stdout, /cloudflared STOPPED/);
+    const url = read(file('data/bridge.err.log')).match(/http:\/\/127\.0\.0\.1:\d+\/agy\/mcp/)?.[0];
+    assert.ok(url, 'local listener missing');
+    await verifyController(url, json(config).localTokens.codex);
+  } finally {
+    ok(invoke('stop'));
+  }
+  assert.ok(!fs.existsSync(file('data/bridge.pid')));
+});
+
+test('Codex installation registers the controller in an empty custom home without touching other clients', t => {
+  const { file, env, config, setup, client } = fixture(t);
+  env.CODEX_HOME = file('custom home');
+  env.DOT_BRIDGE_LOCAL_PORT = '29091';
+  const target = file('custom home/config.toml');
+  const unrelated = file('.claude.json');
+  fs.writeFileSync(unrelated, JSON.stringify({ mcpServers: { [server]: { url: localUrl } } }));
+  const original = read(unrelated);
+  fs.unlinkSync(config);
+  const run = arg => setup(arg, '--client', 'codex');
+  assert.equal(run('--check').status, 1);
+  assert.ok(!fs.existsSync(env.CODEX_HOME) && !fs.existsSync(config));
+  const result = run('--install');
+  ok(result);
+  assert.ok(fs.existsSync(target), 'Codex registration missing');
+  const saved = read(target), cfg = json(config);
+  assert.deepEqual(Object.keys(cfg.localTokens), ['codex']);
+  assert.ok(saved.includes('[mcp_servers.dot-bridge]'));
+  assert.ok(saved.includes('url = "http://127.0.0.1:29091/agy/mcp"'));
+  assert.ok(saved.includes('http_headers = { Authorization = "Bearer ' + cfg.localTokens.codex + '" }'));
+  assert.doesNotMatch(result.stdout + result.stderr, /[a-f0-9]{64}/i);
+  ok(run('--install'));
+  ok(run('--check'));
+  assert.equal(read(unrelated), original);
+  assert.equal(read(target), saved);
+  assert.ok(!fs.existsSync(client));
+  if (!windows) assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+});
 
 test('setup rejects commented, mismatched and ambiguous TOML targets before changing any files', t => {
   const { setup, config, client } = fixture(t);
@@ -147,7 +314,7 @@ if (windows) {
   test('egress refresh validates both documented feeds before replacing the snapshot', t => {
     const { run, file } = fixture(t);
     const feed = file('deploy/egress.json');
-    const old = { custom: ['198.51.100.1/32'], grok: ['192.0.2.1/32'], openai: ['192.0.2.2/32'] };
+    const old = { custom: ['198.51.100.1/32'], grok: ['192.0.2.1/32'], dot: ['192.0.2.2/32'] };
     fs.writeFileSync(feed, JSON.stringify(old));
     function refresh(fault) {
       const command = [
@@ -175,7 +342,7 @@ if (windows) {
     }
     ok(refresh(''));
     assert.deepEqual(json(feed), {
-      ...old, openai: ['198.51.100.0/24', '2001:db8::/32'], grok: ['192.0.2.5/32', '2001:db8:1::/48'],
+      ...old, dot: ['198.51.100.0/24', '2001:db8::/32'], grok: ['192.0.2.5/32', '2001:db8:1::/48'],
     });
   });
 

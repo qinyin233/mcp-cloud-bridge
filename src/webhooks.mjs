@@ -8,6 +8,12 @@ import { timingSafeEqualStr } from './db.mjs';
 const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
 const FQDN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
+export const DEFAULT_ALLOWED_WEBHOOK_HOSTS = Object.freeze({
+  dot: Object.freeze(['connectors.api.openai.com']),
+  claude: Object.freeze([]),
+  grok: Object.freeze([]),
+});
+
 function createPolicyError(message) {
   return Object.assign(new Error(message), { webhookPolicyBlocked: true });
 }
@@ -36,15 +42,12 @@ export function hostMatchesAllowedPattern(host, pattern) {
 }
 
 export function getAllowedWebhookHosts(config, provider) {
-  const providerCfg = config?.providers?.[provider];
-  if (Array.isArray(providerCfg?.allowedWebhookHosts)) {
-    return providerCfg.allowedWebhookHosts;
+  const configured = config?.security?.allowedWebhookHosts;
+  if (configured && Object.prototype.hasOwnProperty.call(configured, provider) && Array.isArray(configured[provider])) {
+    return configured[provider];
   }
-  const securityOverride = config?.security?.allowedWebhookHosts?.[provider];
-  if (Array.isArray(securityOverride)) {
-    return securityOverride;
-  }
-  return [];
+  const fallback = DEFAULT_ALLOWED_WEBHOOK_HOSTS[provider];
+  return Array.isArray(fallback) ? [...fallback] : [];
 }
 
 export function canonicalJson(value) {

@@ -74,4 +74,20 @@ function Protect-BridgeDataDirectory {
       throw 'Could not protect bridge data directory.'
     }
   }
+  # Existing files can have explicit access rules even in a private directory.
+  foreach ($name in 'bridge', 'cloudflared') {
+    foreach ($suffix in 'out.log', 'err.log', 'pid', 'instance.json') {
+      $file = Join-Path $folder.FullName "$name.$suffix"
+      if (!(Test-Path -LiteralPath $file)) { continue }
+      $existing = Get-Acl -LiteralPath $file -ErrorAction Stop
+      if ($existing.GetOwner($sidType).Value -notin @($me.Value, 'S-1-5-32-544')) {
+        throw "Unexpected owner of $name.$suffix."
+      }
+      foreach ($rule in $existing.GetAccessRules($true, $true, $sidType)) {
+        if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted) {
+          throw "Review additional access rules on $name.$suffix."
+        }
+      }
+    }
+  }
 }

@@ -54,7 +54,7 @@ export class BridgeStore {
 
       CREATE TABLE IF NOT EXISTS tasks (
         task_id TEXT PRIMARY KEY,
-        provider TEXT NOT NULL DEFAULT 'default',
+        provider TEXT NOT NULL DEFAULT 'dot',
         session_id TEXT,
         parent_task_id TEXT,
         channel TEXT,
@@ -182,7 +182,7 @@ export class BridgeStore {
       this.db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name)
     );
     if (!taskCols.has('provider')) {
-      this.db.exec("ALTER TABLE tasks ADD COLUMN provider TEXT NOT NULL DEFAULT 'default';");
+      this.db.exec("ALTER TABLE tasks ADD COLUMN provider TEXT NOT NULL DEFAULT 'dot';");
     }
     // Keep the legacy NOT NULL column. An empty value is never a valid token.
     this.db.exec("UPDATE tasks SET submit_token = '' WHERE status IN ('completed','failed','cancelled') AND submit_token <> ''");
@@ -493,7 +493,7 @@ export class BridgeStore {
   }
 
   createTask({
-    provider = 'default',
+    provider = 'dot',
     prompt,
     context = null,
     workspace = null,
@@ -727,11 +727,9 @@ export class BridgeStore {
     const violation = status === 'completed' ? continuationViolation(task, subagentName, reusedSubagent) : null;
     const normalizedStatus = violation ? 'failed' : status;
     const warnings = [];
-    const requireSpecificModel = Boolean(task.requiredModel && task.requiredModel !== 'auto');
-    const requireSpecificEffort = Boolean(task.requiredEffort && task.requiredEffort !== 'auto');
-    const modelMatched = !requireSpecificModel || actualModel === task.requiredModel;
-    const effortMatched = !requireSpecificEffort || actualEffort === task.requiredEffort;
-    const allowedSubmitters = new Set(['subagent', 'remote_agent', 'parent_verbatim']);
+    const modelMatched = actualModel === task.requiredModel;
+    const effortMatched = actualEffort === task.requiredEffort;
+    const allowedSubmitters = new Set(['subagent', 'parent_verbatim']);
     const submitterValid = allowedSubmitters.has(submittedBy);
 
     if (normalizedStatus === 'completed') {
@@ -742,9 +740,9 @@ export class BridgeStore {
         warnings.push(`Reasoning effort mismatch: required "${task.requiredEffort}", got "${actualEffort ?? 'unspecified'}".`);
       }
       if (submittedBy === 'parent_verbatim') {
-        warnings.push('Submitted by remote orchestrator in verbatim fallback mode (not direct subagent submission).');
+        warnings.push('Submitted by parent Dot in verbatim fallback mode (not direct subagent submission).');
       } else if (!submitterValid) {
-        warnings.push(`Unexpected submitted_by="${submittedBy ?? 'unspecified'}"; expected "subagent", "remote_agent", or "parent_verbatim".`);
+        warnings.push(`Unexpected submitted_by="${submittedBy ?? 'unspecified'}"; expected "subagent" or "parent_verbatim".`);
       }
     }
 

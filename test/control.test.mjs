@@ -4,20 +4,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { BridgeStore } from '../src/db.mjs';
-import { createLocalMcpHandler } from '../src/mcp-local.mjs';
-import { createRemoteMcpHandler } from '../src/mcp-remote.mjs';
+import { createAgyMcpHandler } from '../src/mcp-agy.mjs';
+import { createDotMcpHandler } from '../src/mcp-dot.mjs';
 
-const prefix = 'bridge';
+const prefix = 'dot';
 const worker = 'worker';
 function setup(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-control-'));
   const config = {
     enabledProviders: new Map([
-      ['primary', true],
+      ['dot', true],
       ['other', true],
     ]),
-    providers: { primary: {} },
-    defaultProvider: 'primary',
+    providers: { dot: {} },
+    defaultProvider: 'dot',
     defaultModel: 'test',
     defaultReasoningEffort: 'max',
     allowedWorkspaceRoots: [root],
@@ -28,15 +28,15 @@ function setup(t) {
   function reopen() {
     store?.close();
     store = new BridgeStore(path.join(root, 'state.db'));
-    local = createLocalMcpHandler({ store, config });
-    remote = createRemoteMcpHandler({ store, config });
+    local = createAgyMcpHandler({ store, config });
+    remote = createDotMcpHandler({ store, config });
   }
   reopen();
   t.after(() => {
     store.close();
     fs.rmSync(root, { recursive: true, force: true });
   });
-  async function call(handler, name, args, provider = 'primary') {
+  async function call(handler, name, args, provider = 'dot') {
     const r = await handler(
       { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
       { provider },

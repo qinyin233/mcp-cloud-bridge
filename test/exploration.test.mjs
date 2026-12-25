@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createRemoteMcpHandler as createHandler } from '../src/mcp-remote.mjs';
+import { createDotMcpHandler as createHandler } from '../src/mcp-dot.mjs';
 import { BridgeStore } from '../src/db.mjs';
 import { explorationTools, explorationAccess, runExploration } from '../src/exploration.mjs';
 import { workspaceReadFile, workspaceSearch } from '../src/workspace.mjs';

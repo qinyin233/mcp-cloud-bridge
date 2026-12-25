@@ -44,7 +44,7 @@ export function detectCommandShell() {
 
 const SENSITIVE_ENV_KEY_PATTERNS = [
   /(_KEY|_TOKEN|_SECRET|_PASSWORD|_PASSWD|_CREDENTIAL|PRIVATE_KEY|COOKIE|SESSION_ID|AUTH_HEADER|DATABASE_URL|CONN_STR)$/i,
-  /^(OPENAI_|ANTHROPIC_|GEMINI_|GOOGLE_API|AWS_|AZURE_|GH_TOKEN|GITHUB_TOKEN|GITLAB_TOKEN|NPM_TOKEN|PYPI_TOKEN|MCP_BRIDGE_|CF_API|CLOUDFLARE_|HUGGINGFACE_|HF_TOKEN)/i,
+  /^(OPENAI_|ANTHROPIC_|GEMINI_|GOOGLE_API|AWS_|AZURE_|GH_TOKEN|GITHUB_TOKEN|GITLAB_TOKEN|NPM_TOKEN|PYPI_TOKEN|DOT_BRIDGE_|MCP_BRIDGE_|CF_API|CLOUDFLARE_|HUGGINGFACE_|HF_TOKEN)/i,
 ];
 
 const PROTECTED_ENV_OVERRIDES = new Set([
@@ -82,8 +82,8 @@ const BLOCKED_COMMAND_RULES = [
     pattern: /(?:(?:^|\s)-enc(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?\b|\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*\s-e(?:c)?\b)/i,
   },
   {
-    reason: 'Direct access to mcp-cloud-bridge service config, secrets, or credential directories is blocked.',
-    pattern: /(mcp-cloud-bridge|localTokens|(\\|\/|^|\s|~|\$env:USERPROFILE|\$HOME)\.(ssh|aws|gnupg|kube)(\\|\/|\s|"|'|$)|\.agents[\\/]+mcp\b|\.gemini[\\/]+config\b|\.codex[\\/]+auth\.json)/i,
+    reason: 'Direct access to dot-bridge-mcp service config, secrets, or credential directories is blocked.',
+    pattern: /(dot-bridge-mcp|mcp-cloud-bridge|localTokens|bridgeSecret|(\\|\/|^|\s|~|\$env:USERPROFILE|\$HOME)\.(ssh|aws|gnupg|kube)(\\|\/|\s|"|'|$)|\.agents[\\/]+mcp\b|\.gemini[\\/]+config\b|\.codex[\\/]+auth\.json)/i,
   },
   {
     reason: 'Recursive deletion of filesystem root or user home directory is blocked.',
@@ -290,7 +290,7 @@ export function startWorkspaceCommand(
     shellArgs = ['-lc', command];
   }
 
-  const secrets = [...(config.redactions || []), ...redactSecrets].filter(Boolean);
+  const secrets = [...(config.redactions || [config.bridgeSecret]), ...redactSecrets].filter(Boolean);
   const startedAt = Date.now();
   const child = spawn(shellExe, shellArgs, {
     cwd: cwdPath,

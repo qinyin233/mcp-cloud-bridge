@@ -57,11 +57,12 @@ export function readSettings(file) {
 }
 
 export function pendingSettings(entries) {
-  const paths = entries.map(entry => entry.file);
-  const insecure = windows ? windowsAccess(paths) : [];
-  return entries.filter(({ file, before, after }, i) => {
+  const paths = entries.filter(entry => entry.before !== null).map(entry => entry.file);
+  const insecure = new Set(windows ? windowsAccess(paths).map(i => paths[i]) : []);
+  return entries.filter(({ file, before, after }) => {
+    if (before === null) return true;
     const stat = inspect(file);
-    return before !== after || (windows ? insecure.includes(i) : (stat.mode & 0o7777) !== 0o600);
+    return before !== after || (windows ? insecure.has(file) : (stat.mode & 0o7777) !== 0o600);
   });
 }
 
@@ -70,7 +71,8 @@ function stage(entries) {
   try {
     for (const change of entries) {
       const { file, before } = change;
-      if (readSettings(file) !== before) throw Error('Settings changed during setup');
+      if (before === null) fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      else if (readSettings(file) !== before) throw Error('Settings changed during setup');
       const temp = path.join(path.dirname(file), '.bridge-' + randomUUID() + '.tmp');
       fs.closeSync(fs.openSync(temp, 'wx', 0o600));
       prepared.push({ ...change, temp });
@@ -103,8 +105,14 @@ export function applySettings(entries) {
   const written = [];
   try {
     for (const entry of prepared) {
-      if (readSettings(entry.file) !== entry.before) throw Error('Settings changed before replacement');
-      fs.renameSync(entry.temp, entry.file);
+      if (entry.before === null) {
+        // Publish with the staged permissions, without replacing a concurrent creation.
+        fs.linkSync(entry.temp, entry.file);
+        fs.unlinkSync(entry.temp);
+      } else {
+        if (readSettings(entry.file) !== entry.before) throw Error('Settings changed before replacement');
+        fs.renameSync(entry.temp, entry.file);
+      }
       written.push(entry);
       if (readSettings(entry.file) !== entry.after) throw Error('Settings verification failed');
     }
@@ -115,6 +123,11 @@ export function applySettings(entries) {
     const failures = [error];
     for (const {file, before, after} of written.reverse()) {
       try {
+        if (before === null) {
+          if (readSettings(file) !== after) throw Error('Settings changed during rollback');
+          fs.unlinkSync(file);
+          continue;
+        }
         const [rollback] = stage([{file, before: after, after: before}]);
         try {
           if (readSettings(file) !== after) throw Error('Settings changed during rollback');

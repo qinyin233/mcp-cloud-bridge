@@ -1,41 +1,44 @@
-# Security Policy
+# Dot Bridge security policy
 
-`mcp-cloud-bridge` bridges remote cloud AI agents to local developer workspaces. Because misconfigured local bridges can expose sensitive files or command execution to the public internet, security is built in layers by default.
+`dot-bridge-mcp` lets a cloud subagent interact with a local machine. Treat local clients as administrators, the configured connector as a trusted remote party, and project files, peer messages and task outputs as untrusted data. Use the [installation checklist](./README.md#quick-start) before enabling a public route.
 
-## Defense-in-Depth Architecture
+## Keep dispatch local
 
-1. **Strict Dual-Port Isolation**:
-   - `localPort` (`127.0.0.1:18765`): exposes `/local/mcp` and `/health` to local MCP clients only. Enforces per-client 32-byte `Authorization: Bearer <token>`, rejects non-loopback connections, rejects browser `Origin` headers (anti-CSRF / DNS rebinding), and rejects proxy forwarding headers. **Never expose or tunnel this port.**
-   - `remotePort` (`127.0.0.1:18766`): exposes `/<provider>/<secret>/mcp` for remote cloud agents behind Cloudflare Tunnel (or a reverse proxy / native TLS).
-2. **Edge + App-Layer Egress Filtering**:
-   - `npm run waf` generates hostname-scoped Cloudflare WAF Block rules restricting each enabled provider path to that provider's published egress CIDR ranges (never embedding secrets in WAF expressions).
-   - App-layer pre-auth enforces `Host` header validation (`expectedPublicHost`), `CF-Connecting-IP` egress matching per provider, 300 req/min rate limiting, stealth 404 responses, and automatic IP bans after repeated auth failures.
-3. **Per-Provider Identity & Task Isolation**:
-   - Every provider has an independent 256-bit credential, isolated egress CIDRs, isolated webhook allowlist, and strict SQLite task/subscription ownership (`provider` is derived strictly from the authenticated route, never from JSON-RPC payloads).
-4. **Terminal-State Token Retirement**:
-   - Task `submit_token`s (192-bit random) are write-once and atomically cleared on `completed`, `failed`, or `cancelled`. Terminal tasks cannot be re-claimed, modified, or overwritten.
-5. **Outbound Webhook Allowlist, Anti-SSRF & Anti-Redirect**:
-   - Each provider defines `allowedWebhookHosts` (default `[]`, fail-closed).
-   - Callback URLs must use HTTPS on port 443 with no embedded credentials.
-   - Pre-request DNS resolution blocks loopback, RFC 1918 LAN, link-local metadata (`169.254.0.0/16`), CGNAT (`100.64.0.0/10`), and IPv4-mapped IPv6 addresses.
-   - Both request paths connect only to the validated addresses, preserve TLS name verification and reject redirects. Per-attempt timeouts cover DNS, connection and response handling. Challenge bodies are capped at 64 KiB. Error bodies are discarded.
-6. **Workspace Read/Write & Command Execution Guardrails**:
-   - Only the authenticated local main agent declares its current `caller_mode`. A workspace task inherits this grant by default, bounded by server policy. The declaration is a local trust decision and does not attest an OS sandbox. Cloud workers have no grant-setting endpoint.
-   - Workspaces must reside within `allowedWorkspaceRoots`. An empty list disables workspace access. All local clients are trusted administrators.
-   - Symlink / junction escape checks, `..` traversal prevention, protected directory blocks (`.git`, `.github`, `.vscode`, `.agents`, `.claude`, `.codex`, `.cursor`, `.gemini`, `node_modules`), secret file blocks (`.env`, `*.pem`, `*.key`, `id_rsa`, `auth.json`, etc.), and dangerous binary/script extension blocks.
-   - Pre-existing user files cannot be deleted remotely (`workspace_delete_file` only deletes files created during the current task).
-   - `workspace_run_command` is opt-in per task (`allow_exec: true`), scrubs sensitive environment variables, blocks catastrophic/credential-theft patterns, enforces timeouts and output caps, and supports live process-tree termination via `bridge_cancel`.
-   - Every file write, executed command, and denied security event is logged in SQLite (`bridge_audit_log`).
+| Listener | Required protections |
+|---|---|
+| `localPort`, default `127.0.0.1:18765` | `/agy/mcp` and `/health` require a unique 32-byte Bearer credential per client. The server checks the loopback source and Host and rejects Origin and forwarding headers. Never forward this port through a proxy, LAN share or tunnel. |
+| `dotPort`, default `127.0.0.1:18766` | Forward only the exact `/dot/<bridgeSecret>/mcp` route with the [tunnel template](./docs/cloudflare-tunnel.example.yml). Retain the 404 fallback. Keep `security.allowBearerRoute` disabled. The local token has no place in the remote connector. |
 
-## Important Trust Boundary (`mode: "full"` / `allow_exec`)
+If Codex only sees `get_local_task` and other worker tools, repair local registration with `npm run setup-codex`. Check `npm run check-codex` and run `npm run check-codex -- --live` against the intended process. Never expose `dot_dispatch` on the public listener to address a missing local tool.
 
-> **Warning**: `workspace_run_command` runs under your local OS user account with application-layer guardrails rather than an OS kernel/container sandbox.
->
-> - **Trusted workspaces only**: Enable `mode: "full"` (`allow_exec: true`) only on repositories you trust.
-> - **Untrusted third-party repositories**: Always use `mode: "readonly"` to prevent indirect prompt injection from malicious code or READMEs triggering shell commands.
-> - **Global kill switches**: Set `"allowCommandExec": false` or `"allowWorkspaceWrite": false` in `config.json` to disable execution or writing globally.
-> - **Keep secrets out of git**: Never commit `config.json`, `cloudflared/`, `certs/`, or `data/`.
+## Limit public traffic
 
-## Reporting a Vulnerability
+- A Cloudflare Tunnel makes an outbound connection, but its HTTPS hostname remains publicly discoverable. Scans can still reach the edge. Use a dedicated hostname and verify `security.expectedPublicHost`. Traffic terminates at the edge. Treat the URL path as a secret visible to the proxy and any access logs.
+- Review [the egress snapshot](./deploy/egress.json) and update stale ranges before use. `npm run waf` only generates a preview. Deploy and verify hostname-scoped Block rules ahead of skips, covering both unexpected paths and unauthorized provider egress. The rules omit secrets. The local tunnel checks the exact path. Use a zone-scoped API token in a separate shell when deploying via `npm run waf -- --apply`.
+- Keep `security.trustLocalProxy` enabled for this deployment. Only the trusted local tunnel should forward traffic, preserving Host and supplying the verified `CF-Connecting-IP`. Other local processes could forge headers. A matching egress address alone cannot identify an individual user or workspace. The application independently checks the provider route, egress network and secret, rate limits requests and temporarily bans repeated authentication failures.
+- Dot uses `bridgeSecret`. Optional Claude and Grok routes start disabled. Keep provider secrets unique and provision independent ingress and callback policies. The authenticated route determines provider ownership of tasks and subscriptions. A provider identity can cover multiple workers. Give access only to trusted connectors.
 
-Please do not open a public issue for security vulnerabilities. Report them privately via GitHub Security Advisories or contact the repository maintainers directly with reproduction details.
+## Protect callbacks and tasks
+
+`security.allowedWebhookHosts` restricts subscriptions and deliveries by provider. By default only the configured Dot callback host is allowed. Empty lists deny callbacks. The normal public policy requires HTTPS on port 443, rejects embedded credentials, checks DNS answers for private and local targets, pins validated addresses for the request and rejects redirects. Keep test-only local webhook allowances disabled. Never use a wildcard to work around an unexpected callback.
+
+The bridge signs outbound event callbacks. A webhook signals a state change. Claim one worker per provider and task ID. Keep `claim_id` and `submit_token` private. Retry a lost claim using its original key. The bridge clears submission credentials on completion, failure or cancellation. Never put tokens in shared notes, attachments or results. A completed task can still have a policy warning or fail verification. Model, effort and native worker identity are worker reports.
+
+Cancellation revokes task grants before local process shutdown is necessarily confirmed. Inspect `cancellation.stop_state` in `dot_status`. Wait on `stopping` and investigate `unconfirmed` before reusing the directory. Check cloud interruption separately. Files already changed or data already transmitted remain affected.
+
+## Constrain local access
+
+- Keep `allowedWorkspaceRoots` empty until needed. Add only trusted, narrow project directories. Keep bridge settings, databases, tunnel credentials and client profiles outside those roots. Consider confidential files before authorizing even read-only cloud access.
+- Declare the main agent's current `caller_mode` on each dispatch, followup and group. Narrow it with `mode` when appropriate. This is a trusted local declaration. The server cannot independently attest to the caller's sandbox. A full grant with a workspace can enable shell access by default.
+- File tools enforce workspace boundaries, reject traversal and unsafe links, protect sensitive paths and limit deletion to unchanged files created by the task. **Commands run with the bridge account's OS privileges.** A working directory, scrubbed environment, output caps, timeouts, worktrees and snapshots cannot contain arbitrary shell commands. Shell commands can access other files, credentials and the network. Avoid execution for untrusted projects. For stronger isolation use a dedicated account or disposable VM with restricted mounts, secrets and network access.
+- To disable command execution and writing globally, set both `allowCommandExec` and `allowWorkspaceWrite` to `false` and restart. Review `dot_audit_log`, `dot_result` and isolated changes before merging. Review dependencies and test scripts before running them.
+
+## Credentials, storage and incidents
+
+Restrict access to `config.json`, client settings, `cloudflared/`, `certs/`, `data/` and backups. These can contain full URLs, callback secrets, task contents, local paths, attachments, command output and credentials. Never commit or paste them into public issues. Keep management credentials out of the bridge environment. Preview retention changes with `npm run history -- --days 90` and review the scope before applying them.
+
+For a suspected leak, disable the public route, revoke affected tasks and check process shutdown. Preserve private audit evidence. Rotate compromised credentials, including affected local tokens or tunnel keys separately. `npm run rotate-secret` rotates the Dot path secret and synchronizes a matching ingress file. Reconfigure the connector and verify subscriptions before resuming. Review changes, logs and backups for any further exposure.
+
+## Report a vulnerability
+
+Contact the maintainers privately or use the repository's private vulnerability reporting feature if available. Include the version, platform, scope and a minimal reproduction using placeholders. Keep credentials, full connector URLs and personal data out of reports. Avoid public issues for unpatched vulnerabilities.

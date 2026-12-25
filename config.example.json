@@ -3,35 +3,14 @@
   "localPort": 18765,
   "maxConcurrentTasks": 6,
   "unclaimedTaskTimeoutSeconds": 1800,
-  "remotePort": 18766,
-  "defaultProvider": "provider_a",
+  "dotPort": 18766,
+  "bridgeSecret": "REPLACE_WITH_SETUP_AUTH",
   "localTokens": {},
-  "providers": {
-    "provider_a": {
-      "enabled": true,
-      "secret": "REPLACE_WITH_SETUP_AUTH",
-      "egressKey": "provider_a",
-      "allowedWebhookHosts": [
-        "hooks-a.example.com"
-      ],
-      "defaultModel": "auto",
-      "defaultReasoningEffort": "auto"
-    },
-    "provider_b": {
-      "enabled": false,
-      "secret": "REPLACE_WITH_SETUP_AUTH",
-      "egressKey": "provider_b",
-      "allowedWebhookHosts": [
-        "hooks-b.example.com"
-      ],
-      "defaultModel": "auto",
-      "defaultReasoningEffort": "auto"
-    }
-  },
-  "dbPath": "./data/bridge.db",
+  "providers": {},
+  "dbPath": "./data/dot-bridge.db",
   "publicBaseUrl": "https://bridge.example.com",
-  "defaultModel": "auto",
-  "defaultReasoningEffort": "auto",
+  "defaultModel": "gpt-6.2-astra",
+  "defaultReasoningEffort": "max",
   "subscriptionTtlHours": 168,
   "webhookTimeoutMs": 15000,
   "webhookMaxRetries": 3,
@@ -39,7 +18,7 @@
   "allowWorkspaceWrite": true,
   "allowCommandExec": true,
   "maxHttpBodyBytes": 25165824,
-  "remoteTls": {
+  "dotTls": {
     "enabled": false,
     "certPath": "./certs/fullchain.pem",
     "keyPath": "./certs/privkey.pem",
@@ -51,6 +30,13 @@
     "allowBearerRoute": false,
     "stealth404": true,
     "allowedClientCidrs": [],
+    "allowedWebhookHosts": {
+      "dot": [
+        "connectors.api.openai.com"
+      ],
+      "claude": [],
+      "grok": []
+    },
     "maxTrackedIps": 8192,
     "rateLimitPerMinute": 300,
     "authFailThreshold": 5,

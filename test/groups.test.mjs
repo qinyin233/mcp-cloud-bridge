@@ -4,11 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { BridgeStore } from '../src/db.mjs';
-import { createLocalMcpHandler as makeLocal } from '../src/mcp-local.mjs';
-import { createRemoteMcpHandler as makeRemote } from '../src/mcp-remote.mjs';
+import { createAgyMcpHandler as makeLocal } from '../src/mcp-agy.mjs';
+import { createDotMcpHandler as makeRemote } from '../src/mcp-dot.mjs';
 
-const owner = 'primary',
-  prefix = 'bridge';
+const owner = 'dot',
+  prefix = 'dot';
 function setup(t, max = 2) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'teams-'));
   const workspace = path.join(root, 'ws');

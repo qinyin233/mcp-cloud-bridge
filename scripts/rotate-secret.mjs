@@ -2,10 +2,10 @@ import crypto from 'node:crypto';
 import { applySettings, readSettings } from './settings.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { PROJECT_ROOT, maskSecret } from '../src/config.mjs';
+import { PROJECT_ROOT } from '../src/config.mjs';
 
-const configPath = process.env.MCP_BRIDGE_CONFIG
-  ? path.resolve(process.env.MCP_BRIDGE_CONFIG)
+const configPath = process.env.DOT_BRIDGE_CONFIG
+  ? path.resolve(process.env.DOT_BRIDGE_CONFIG)
   : path.join(PROJECT_ROOT, 'config.json');
 
 if (!fs.existsSync(configPath)) {
@@ -15,21 +15,24 @@ if (!fs.existsSync(configPath)) {
 
 const original = readSettings(configPath);
 const cfg = JSON.parse(original);
-const idx = process.argv.indexOf('--provider');
-const provider = idx >= 0 && process.argv[idx + 1]
-  ? process.argv[idx + 1].trim().toLowerCase()
-  : (cfg.defaultProvider || Object.keys(cfg.providers || {})[0]);
-
-if (!provider || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(provider) || !Object.hasOwn(cfg.providers ?? {}, provider)) {
-  console.error(`Unknown provider "${provider}". Available: ${Object.keys(cfg.providers || {}).join(', ')}`);
-  process.exit(1);
+const args = process.argv.slice(2);
+if (args.length && (args.length !== 2 || args[0] !== '--provider')) {
+  throw Error('Usage: npm run rotate-secret -- [--provider dot|claude|grok]');
+}
+const provider = args.length ? args[1].trim().toLowerCase() : 'dot';
+if (provider !== 'dot' && (!['claude', 'grok'].includes(provider) || !Object.hasOwn(cfg.providers ?? {}, provider))) {
+  throw Error('Unknown or unconfigured provider.');
+}
+if (provider === 'dot' && process.env.DOT_BRIDGE_SECRET) {
+  throw Error('DOT_BRIDGE_SECRET overrides bridgeSecret. Resolve the override before rotating the file.');
 }
 
-const previous = cfg.providers[provider].secret;
+const target = provider === 'dot' ? cfg : cfg.providers[provider];
+const key = provider === 'dot' ? 'bridgeSecret' : 'secret';
+const previous = target?.[key];
 if (!/^[0-9a-f]{64}$/i.test(previous)) throw Error('Missing or invalid provider key. Run setup-auth first.');
-const oldMasked = maskSecret(previous);
 const nextSecret = crypto.randomBytes(32).toString('hex');
-cfg.providers[provider].secret = nextSecret;
+target[key] = nextSecret;
 
 const changes = [{ file: configPath, before: original, after: JSON.stringify(cfg, null, 2) + '\n' }];
 const cfConfigPath = path.join(PROJECT_ROOT, 'cloudflared', 'config.yml');
@@ -63,8 +66,6 @@ if (changes.length > 1) console.log('Synchronized ' + cfConfigPath);
 
 console.log(`Provider secret rotated successfully for "${provider}".`);
 console.log(`  Config : ${configPath}`);
-console.log(`  Old    : ${oldMasked}`);
-console.log(`  New    : ${maskSecret(nextSecret)} (inspect config.json locally to copy full value)`);
 console.log('Next steps:');
 console.log('  1. Restart the local bridge and tunnel services.');
 console.log(`  2. Update the remote MCP connector URL for "${provider}" and re-subscribe events.`);

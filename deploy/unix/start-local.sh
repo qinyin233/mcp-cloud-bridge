@@ -5,10 +5,30 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 PROJECT_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
 DATA_DIR="$PROJECT_ROOT/data"
 CF_CFG="$PROJECT_ROOT/cloudflared/config.yml"
-TUNNEL_NAME="${TUNNEL_NAME:-mcp-cloud-bridge}"
+TUNNEL_NAME="${TUNNEL_NAME:-dot-bridge}"
 PROTOCOL="${CF_PROTOCOL:-http2}"
 . "$SCRIPT_DIR/instance.sh"
-mkdir -p "$DATA_DIR"
+
+NODE_BIN="$(command -v node || true)"
+if [ -z "$NODE_BIN" ]; then
+  echo "Node.js 22.22.1 or later is required on PATH." >&2
+  exit 1
+fi
+if [ -f "$CF_CFG" ]; then
+  CF_BIN="$PROJECT_ROOT/bin/cloudflared"
+  if [ ! -x "$CF_BIN" ]; then
+    CF_BIN="$(command -v cloudflared || true)"
+  fi
+  if [ -z "$CF_BIN" ]; then
+    echo "cloudflared binary not found in bin/ or PATH." >&2
+    exit 1
+  fi
+fi
+case "${DOT_BRIDGE_CONFIG:-}" in
+  ''|/*) ;;
+  *) export DOT_BRIDGE_CONFIG="$PWD/$DOT_BRIDGE_CONFIG" ;;
+esac
+"$NODE_BIN" --no-warnings=ExperimentalWarning "$PROJECT_ROOT/deploy/prepare.mjs"
 cd "$PROJECT_ROOT"
 
 start_instance() {
@@ -32,18 +52,10 @@ start_instance() {
   echo "$name started (PID $child)"
 }
 
-start_instance bridge 1 "$(command -v node)" --no-warnings=ExperimentalWarning "$PROJECT_ROOT/src/server.mjs"
+start_instance bridge 1 "$NODE_BIN" --no-warnings=ExperimentalWarning "$PROJECT_ROOT/src/server.mjs"
 if [ ! -f "$CF_CFG" ]; then
   echo "Skipping cloudflared because $CF_CFG was not found."
   exit 0
-fi
-CF_BIN="$PROJECT_ROOT/bin/cloudflared"
-if [ ! -x "$CF_BIN" ]; then
-  CF_BIN="$(command -v cloudflared || true)"
-fi
-if [ -z "$CF_BIN" ]; then
-  echo "cloudflared binary not found in bin/ or PATH." >&2
-  exit 1
 fi
 start_instance cloudflared 2 "$CF_BIN" tunnel --no-autoupdate --loglevel warn \
   --config "$CF_CFG" --protocol "$PROTOCOL" run "$TUNNEL_NAME"

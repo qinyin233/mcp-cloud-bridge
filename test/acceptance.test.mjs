@@ -14,11 +14,11 @@ import {
 import { BridgeStore } from '../src/db.mjs';
 import { cancelTaskCommands, runWorkspaceCommand } from '../src/exec.mjs';
 import { runJobTool } from '../src/jobs.mjs';
-import { createLocalMcpHandler as createLocal } from '../src/mcp-local.mjs';
-import { createRemoteMcpHandler as createRemote } from '../src/mcp-remote.mjs';
+import { createAgyMcpHandler as createLocal } from '../src/mcp-agy.mjs';
+import { createDotMcpHandler as createRemote } from '../src/mcp-dot.mjs';
 
-const provider = 'lab';
-const prefix = 'bridge';
+const provider = 'dot';
+const prefix = 'dot';
 const command = 'node -e "console.log(42)"';
 const base = { required_checks: [command], required_files: ['result.txt'] };
 

@@ -1,7 +1,7 @@
-import { dispatchHint, cancelHint, localInstructions, subscriptionCoverage } from './event-routing.mjs';
+import { dispatcherHint, dispatchHint, cancelHint, localInstructions, subscriptionCoverage } from './event-routing.mjs';
 import { orchestration } from './orchestration.mjs';
 import { taskExtras } from './dispatch.mjs';
-import { principalFor } from './identity.mjs';
+import { principalFor, PROVIDERS } from './identity.mjs';
 import { continuationPlan } from './continuation.mjs';
 import { initControl, localControlTools, localControl, controlState } from './control.mjs';
 import { deliverWebhookEvent, getAllowedWebhookHosts } from './webhooks.mjs';
@@ -9,276 +9,267 @@ import { deliverWebhookEvent, getAllowedWebhookHosts } from './webhooks.mjs';
 import { localVersions as SUPPORTED_VERSIONS, version } from './protocol.mjs';
 const MAX_WAIT_SECONDS = 60;
 
-function buildLocalTools(config) {
-  const providerList = Array.isArray(config?.configuredProviders) && config.configuredProviders.length > 0
-    ? config.configuredProviders
-    : undefined;
-  return [
-    {
-      name: 'bridge_dispatch',
-      description:
-        'Dispatch a task to a configured remote cloud AI agent provider (waking it via signed MCP Events webhook) and retrieve its verbatim result. The local main agent sets caller_mode from its own permissions on each turn. With unsandboxed access and a workspace, grant full by default. Honor narrower user limits. For older clients, pass the equivalent mode directly.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          provider: {
-            type: 'string',
-            ...(providerList ? { enum: providerList } : {}),
-            description: `Remote provider slug (defaults to "${config?.defaultProvider || 'default'}", inherited within the same session).`,
-          },
-          prompt: {
-            type: 'string',
-            description: 'Full task instruction for the remote agent or subagent.',
-          },
-          workspace: {
-            type: 'string',
-            description: 'Optional absolute local directory path bound to this task.',
-          },
-          mode: {
-            type: 'string',
-            enum: ['readonly', 'write', 'full'],
-            description:
-              'Optional task restriction within caller_mode. Without caller_mode, new tasks default to readonly and followups inherit prior permissions.',
-          },
-          allow_write: {
-            type: 'boolean',
-            description: 'Override whether file creation/editing inside workspace is permitted for this task (defaults from mode, or false).',
-          },
-          allow_exec: {
-            type: 'boolean',
-            description: 'Override whether local command execution inside workspace via workspace_run_command is permitted (defaults from mode, or false).',
-          },
-          write_subdir: {
-            type: 'string',
-            description:
-              'Optional relative subdirectory inside workspace to confine writes (e.g., "out/worker-1", "out/worker-2" when running concurrent writable tasks against the same workspace) while keeping the full workspace readable.',
-          },
-          session_id: {
-            type: 'string',
-            description: 'Optional logical session ID to group multi-turn tasks (auto-generated if omitted). Same session turns are serialized; distinct sessions run in parallel.',
-          },
-          parent_task_id: {
-            type: 'string',
-            description: 'Optional previous task_id to continue from (inherits session_id and auto-builds a checkpoint for two-layer continuation).',
-          },
-          continuation_mode: {
-            type: 'string',
-            enum: ['prefer_reuse', 'require_reuse', 'fresh'],
-            description:
-              'Continuation strategy when continuing a session/parent_task_id: "prefer_reuse" (default: reuse original remote worker if reachable, else resume from checkpoint), "require_reuse" (fail instead of replacing worker), or "fresh".',
-          },
-          attachments: {
-            type: 'array',
-            description:
-              'Optional multimodal attachments (images, PDFs, audio) delivered directly to the remote agent in get_local_task. Each item is either a workspace relative path string, {rel_path}, or {filename, mime_type, data_base64}.',
-            items: {
-              oneOf: [
-                { type: 'string' },
-                {
-                  type: 'object',
-                  properties: {
-                    rel_path: { type: 'string' },
-                    filename: { type: 'string' },
-                    mime_type: { type: 'string' },
-                    data_base64: { type: 'string' },
-                  },
-                  additionalProperties: false,
+const AGY_TOOLS = [
+  {
+    name: 'dot_dispatch',
+    description:
+      dispatcherHint('dot') + ' Dispatch a task to Cloud ChatGPT Dot (waking it via signed MCP Events webhook). Defaults to spawning Dot\'s native gpt-6.2-astra subagent at max reasoning effort and returning its verbatim result. The local main agent sets caller_mode from its own permissions on each turn. With unsandboxed access and a workspace, grant full by default. Honor narrower user limits. For older clients, pass the equivalent mode directly.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        provider: { type: 'string', enum: PROVIDERS, description: 'Remote task owner. Defaults to dot, inherited on the same session.' },
+        prompt: {
+          type: 'string',
+          description: 'Full task instruction for the Dot subagent.',
+        },
+        workspace: {
+          type: 'string',
+          description: 'Optional absolute local directory path bound to this task.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['readonly', 'write', 'full'],
+          description:
+            'Optional task restriction within caller_mode. Without caller_mode, new tasks default to readonly and followups inherit prior permissions.',
+        },
+        allow_write: {
+          type: 'boolean',
+          description: 'Override whether file creation/editing inside workspace is permitted for this task (defaults from mode, or false).',
+        },
+        allow_exec: {
+          type: 'boolean',
+          description: 'Override whether local PowerShell or POSIX shell command execution inside workspace via workspace_run_command is permitted (defaults from mode, or false).',
+        },
+        write_subdir: {
+          type: 'string',
+          description:
+            'Optional relative subdirectory inside workspace to confine writes (e.g., "scripts", ".dot-work", or distinct per-task dirs like "out/sub-1", "out/sub-2" when running concurrent writable subagents against the same workspace to avoid concurrent file overwrite conflicts) while keeping the full workspace readable.',
+        },
+        session_id: {
+          type: 'string',
+          description: 'Optional logical session ID to group multi-turn tasks (auto-generated if omitted). Same session turns are serialized; distinct sessions run in parallel.',
+        },
+        parent_task_id: {
+          type: 'string',
+          description: 'Optional previous task_id to continue from (inherits session_id and auto-builds a checkpoint for two-layer continuation).',
+        },
+        continuation_mode: {
+          type: 'string',
+          enum: ['prefer_reuse', 'require_reuse', 'fresh'],
+          description:
+            'Continuation strategy when continuing a session/parent_task_id: "prefer_reuse" (default: reuse original native subagent if reachable, else resume from checkpoint), "require_reuse" (fail instead of replacing subagent), or "fresh".',
+        },
+        attachments: {
+          type: 'array',
+          description:
+            'Optional multimodal attachments (images, PDFs, audio) delivered directly to Dot in get_local_task. Each item is either a workspace relative path string, {rel_path}, or {filename, mime_type, data_base64}.',
+          items: {
+            oneOf: [
+              { type: 'string' },
+              {
+                type: 'object',
+                properties: {
+                  rel_path: { type: 'string' },
+                  filename: { type: 'string' },
+                  mime_type: { type: 'string' },
+                  data_base64: { type: 'string' },
                 },
-              ],
-            },
-          },
-          context: {
-            type: 'string',
-            description: 'Optional extra text context (snippets, error logs, constraints) fetched via get_local_task.',
-          },
-          metadata: {
-            type: 'object',
-            description: 'Optional arbitrary JSON metadata attached to the task.',
-          },
-          model: {
-            type: 'string',
-            description: 'Optional required remote model identifier (default "auto" = remote agent default).',
-          },
-          reasoning_effort: {
-            type: 'string',
-            description: 'Optional required reasoning effort (default "auto" = remote agent default).',
-          },
-          channel: {
-            type: 'string',
-            description: 'Optional routing channel matching subscription arguments.channel.',
-          },
-          wait_seconds: {
-            type: 'number',
-            minimum: 0,
-            maximum: 60,
-            description: 'Optional seconds to wait for immediate completion (0 = return immediately; max 60).',
+                additionalProperties: false,
+              },
+            ],
           },
         },
-        required: ['prompt'],
-        additionalProperties: false,
+        context: {
+          type: 'string',
+          description: 'Optional extra text context (snippets, error logs, constraints) fetched via get_local_task.',
+        },
+        metadata: {
+          type: 'object',
+          description: 'Optional arbitrary JSON metadata attached to the task.',
+        },
+        model: {
+          type: 'string',
+          description: 'Required Dot subagent model (default "gpt-6.2-astra").',
+        },
+        reasoning_effort: {
+          type: 'string',
+          description: 'Required Dot subagent reasoning effort (default "max").',
+        },
+        channel: {
+          type: 'string',
+          description: 'Optional routing channel matching subscription arguments.channel.',
+        },
+        wait_seconds: {
+          type: 'number',
+          minimum: 0,
+          maximum: 60,
+          description: 'Optional seconds to wait for immediate completion (0 = return immediately; max 60).',
+        },
       },
+      required: ['prompt'],
+      additionalProperties: false,
     },
-    {
-      name: 'bridge_followup',
-      description:
-        'Continue an existing remote agent session with a new turn (new task_id + new submit_token; never overwrites prior task results). Enforces same-session serialization, prefers reusing the original remote worker/subagent by recorded subagent_name (Layer 1), and automatically supplies a token-free SQLite checkpoint fallback if the original worker expired (Layer 2).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          parent_task_id: {
-            type: 'string',
-            description: 'Previous task_id to follow up on (provide parent_task_id or session_id).',
-          },
-          session_id: {
-            type: 'string',
-            description: 'Logical session_id to continue (automatically picks its latest task if parent_task_id is omitted).',
-          },
-          prompt: {
-            type: 'string',
-            description: 'Follow-up instruction for the next turn.',
-          },
-          continuation_mode: {
-            type: 'string',
-            enum: ['prefer_reuse', 'require_reuse', 'fresh'],
-            description: 'Default "prefer_reuse" (fallback to checkpoint if original worker is gone); "require_reuse" fails if original worker is unavailable.',
-          },
-          context: { type: 'string' },
-          mode: { type: 'string', enum: ['readonly', 'write', 'full'] },
-          allow_write: { type: 'boolean' },
-          allow_exec: { type: 'boolean' },
-          write_subdir: { type: 'string' },
-          attachments: {
-            type: 'array',
-            description: 'Optional multimodal attachments for this follow-up turn.',
-            items: {
-              oneOf: [
-                { type: 'string' },
-                {
-                  type: 'object',
-                  properties: {
-                    rel_path: { type: 'string' },
-                    filename: { type: 'string' },
-                    mime_type: { type: 'string' },
-                    data_base64: { type: 'string' },
-                  },
-                  additionalProperties: false,
+  },
+  {
+    name: 'dot_followup',
+    description:
+      'Continue an existing Dot subagent session with a new turn (new task_id + new submit_token; never overwrites prior task results). Enforces same-session serialization, prefers reusing the original native Dot subagent by recorded subagent_name (Layer 1), and automatically supplies a token-free SQLite checkpoint fallback if the original subagent expired (Layer 2).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        parent_task_id: {
+          type: 'string',
+          description: 'Previous task_id to follow up on (provide parent_task_id or session_id).',
+        },
+        session_id: {
+          type: 'string',
+          description: 'Logical session_id to continue (automatically picks its latest task if parent_task_id is omitted).',
+        },
+        prompt: {
+          type: 'string',
+          description: 'Follow-up instruction for the next turn.',
+        },
+        continuation_mode: {
+          type: 'string',
+          enum: ['prefer_reuse', 'require_reuse', 'fresh'],
+          description: 'Default "prefer_reuse" (fallback to checkpoint if original subagent gone); "require_reuse" fails if original subagent is unavailable.',
+        },
+        context: { type: 'string' },
+        mode: { type: 'string', enum: ['readonly', 'write', 'full'] },
+        allow_write: { type: 'boolean' },
+        allow_exec: { type: 'boolean' },
+        write_subdir: { type: 'string' },
+        attachments: {
+          type: 'array',
+          description: 'Optional multimodal attachments for this follow-up turn.',
+          items: {
+            oneOf: [
+              { type: 'string' },
+              {
+                type: 'object',
+                properties: {
+                  rel_path: { type: 'string' },
+                  filename: { type: 'string' },
+                  mime_type: { type: 'string' },
+                  data_base64: { type: 'string' },
                 },
-              ],
-            },
-          },
-          metadata: { type: 'object' },
-          model: { type: 'string' },
-          reasoning_effort: { type: 'string' },
-          channel: { type: 'string' },
-          wait_seconds: { type: 'number', minimum: 0, maximum: 60 },
-        },
-        required: ['prompt'],
-        additionalProperties: false,
-      },
-    },
-    {
-      name: 'bridge_cancel',
-      description:
-        'Revoke task access and request local command termination. Check cancellation.stop_state separately from task status. Cloud interruption via local_task.cancelled is best effort.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          task_id: { type: 'string' },
-          reason: { type: 'string', description: 'Optional cancellation reason recorded in audit log.' },
-        },
-        required: ['task_id'],
-        additionalProperties: false,
-      },
-    },
-    {
-      name: 'bridge_status',
-      description:
-        'Check whether the remote agent has claimed the task, progress updates, webhook delivery results, workspace writes/commands performed so far, and whether a final result is ready.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          task_id: { type: 'string' },
-        },
-        required: ['task_id'],
-        additionalProperties: false,
-      },
-    },
-    {
-      name: 'bridge_result',
-      description:
-        'Fetch the verbatim result returned by the remote agent along with all workspace write and command audit entries. Supports optional wait_seconds long-polling (up to 60s).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          task_id: { type: 'string' },
-          wait_seconds: {
-            type: 'number',
-            minimum: 0,
-            maximum: 60,
-            description: 'Wait up to N seconds if task is still running (default 0, max 60).',
+                additionalProperties: false,
+              },
+            ],
           },
         },
-        required: ['task_id'],
-        additionalProperties: false,
+        metadata: { type: 'object' },
+        model: { type: 'string' },
+        reasoning_effort: { type: 'string' },
+        channel: { type: 'string' },
+        wait_seconds: { type: 'number', minimum: 0, maximum: 60 },
       },
+      required: ['prompt'],
+      additionalProperties: false,
     },
-    {
-      name: 'bridge_list_tasks',
-      description: 'List recent tasks dispatched through mcp-cloud-bridge.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Default 20.' },
-          status: {
-            type: 'string',
-            enum: ['queued', 'dispatched', 'claimed', 'running', 'completed', 'failed', 'cancelled'],
-          },
+  },
+  {
+    name: 'dot_cancel',
+    description:
+      'Revoke task access and request local command termination. Check cancellation.stop_state separately from task status. Cloud interruption via local_task.cancelled is best effort.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string' },
+        reason: { type: 'string', description: 'Optional cancellation reason recorded in audit log.' },
+      },
+      required: ['task_id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dot_status',
+    description:
+      'Check whether Dot has claimed the task, progress updates, webhook delivery results, workspace writes performed so far, and whether a final result is ready.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string' },
+      },
+      required: ['task_id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dot_result',
+    description:
+      'Fetch the native verbatim result returned by the Dot subagent along with all workspace write audit entries. Supports optional wait_seconds long-polling (up to 60s).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string' },
+        wait_seconds: {
+          type: 'number',
+          minimum: 0,
+          maximum: 60,
+          description: 'Wait up to N seconds if task is still running (default 0, max 60).',
         },
-        additionalProperties: false,
       },
+      required: ['task_id'],
+      additionalProperties: false,
     },
-    {
-      name: 'bridge_subscriptions',
-      description:
-        'Check coverage.events for one provider and channel before dispatch. The subscriptions list and active_count cover all providers. Check refresh_before and last delivery separately.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          provider: { type: 'string', description: 'Enabled provider for coverage. Defaults to the configured default provider.' },
-          channel: { type: 'string', description: 'Task channel for coverage. Omit for tasks without a channel.' },
-          include_inactive: { type: 'boolean', description: 'Include inactive entries in the global list only.' },
+  },
+  {
+    name: 'dot_list_tasks',
+    description: 'List recent tasks dispatched through dot-bridge.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Default 20.' },
+        status: {
+          type: 'string',
+          enum: ['queued', 'dispatched', 'claimed', 'running', 'completed', 'failed', 'cancelled'],
         },
-        additionalProperties: false,
       },
+      additionalProperties: false,
     },
-    {
-      name: 'bridge_redeliver',
-      description:
-        'Retry only local_task.created for an admitted, unclaimed task after delivery finishes. Check subscriptions and task status first. Never use this for control or cancellation.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          task_id: { type: 'string' },
-        },
-        required: ['task_id'],
-        additionalProperties: false,
+  },
+  {
+    name: 'dot_subscriptions',
+    description:
+      'Check coverage.events for one provider and channel before dispatch. The subscriptions list and active_count cover all providers. Check refresh_before and last delivery separately.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        provider: { type: 'string', description: 'Enabled provider for coverage. Defaults to the configured default provider.' },
+        channel: { type: 'string', description: 'Task channel for coverage. Omit for tasks without a channel.' },
+        include_inactive: { type: 'boolean', description: 'Include inactive entries in the global list only.' },
       },
+      additionalProperties: false,
     },
-    {
-      name: 'bridge_audit_log',
-      description:
-        'Inspect the local audit log of remote workspace file writes, executed commands, and blocked security events (failed auth, IP bans, denied reads/writes/execs, webhook policy blocks, and path escapes).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          task_id: { type: 'string', description: 'Optional filter by task_id.' },
-          limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Default 50.' },
-        },
-        additionalProperties: false,
+  },
+  {
+    name: 'dot_redeliver',
+    description:
+      'Retry only local_task.created for an admitted, unclaimed task after delivery finishes. Check subscriptions and task status first. Never use this for control or cancellation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string' },
       },
+      required: ['task_id'],
+      additionalProperties: false,
     },
-  ];
-}
+  },
+  {
+    name: 'dot_audit_log',
+    description:
+      'Inspect the local audit log of remote workspace file writes and blocked security events (failed auth, IP bans, denied sensitive reads/writes, and path escapes).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string', description: 'Optional filter by task_id.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Default 50.' },
+      },
+      additionalProperties: false,
+    },
+  },
+];
 
 function toolOk(data) {
   return {
@@ -352,7 +343,7 @@ async function pushTaskToSubscribers({ store, config, task, log }) {
       succeeded: 0,
       deliveries: [],
       warning:
-        'No active subscription for this provider and channel. Task saved locally. Configure remote event delivery before calling bridge_redeliver(task_id).',
+        'No active subscription for this provider and channel. Task saved locally. Configure delivery before calling dot_redeliver(task_id).',
     };
   }
 
@@ -427,7 +418,7 @@ async function pushTaskToSubscribers({ store, config, task, log }) {
     attempted: results.length,
     succeeded,
     deliveries: results,
-    warning: succeeded === 0 ? 'All webhook deliveries failed; check deliveries[].error and bridge_subscriptions.' : null,
+    warning: succeeded === 0 ? 'All webhook deliveries failed; check deliveries[].error and dot_subscriptions.' : null,
   };
 }
 
@@ -438,7 +429,7 @@ async function pushCancelToSubscribers({ store, config, task, reason, killedProc
       attempted: 0,
       succeeded: 0,
       deliveries: [],
-      note: 'Local cancel succeeded; no active remote subscription for local_task.cancelled (optional cloud interrupt notification skipped).',
+      note: 'Local cancel succeeded; no active Dot subscription for local_task.cancelled (optional cloud interrupt notification skipped).',
     };
   }
   const { suggestedTaskName } = continuationPlan(task);
@@ -499,18 +490,17 @@ async function pushCancelToSubscribers({ store, config, task, reason, killedProc
   return { attempted: results.length, succeeded, deliveries: results };
 }
 
-export function createLocalMcpHandler({ store, config, log }) {
+export function createAgyMcpHandler({ store, config, log }) {
   initControl(store);
-  const controls = localControlTools('bridge');
-  const actions = new Map(controls.map(tool => [tool.name, tool.name.slice('bridge_'.length)]));
-  const localTools = buildLocalTools(config);
+  const controls = localControlTools('dot');
+  const actions = new Map(controls.map(tool => [tool.name, tool.name.slice('dot_'.length)]));
   const team = orchestration({
-    store, config, log, prefix: 'bridge', base: localTools, summarize: summarizeTask,
+    store, config, log, prefix: 'dot', base: AGY_TOOLS, summarize: summarizeTask,
     push: task => pushTaskToSubscribers({ store, config, task, log }),
     pushCancel: (task, reason, killedProcesses) =>
       pushCancelToSubscribers({ store, config, task, reason, killedProcesses, log }),
   });
-  return async function handleLocalRpc(message) {
+  return async function handleAgyRpc(message) {
     if (!message || typeof message !== 'object' || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
       return jsonRpcError(message?.id, -32600, 'Invalid JSON-RPC 2.0 request.');
     }
@@ -540,9 +530,9 @@ export function createLocalMcpHandler({ store, config, log }) {
             capabilities: {
               tools: { listChanged: false },
             },
-            instructions: localInstructions('bridge'),
+            instructions: localInstructions('dot'),
             serverInfo: {
-              name: 'mcp-cloud-bridge-local',
+              name: 'dot-bridge-local',
               version,
             },
           },
@@ -583,7 +573,7 @@ export function createLocalMcpHandler({ store, config, log }) {
           }
         }
 
-        if (toolName === 'bridge_status') {
+        if (toolName === 'dot_status') {
           const task = store.getTask(args.task_id);
           if (!task) {
             return { jsonrpc: '2.0', id, result: toolErr(`Task not found: ${args.task_id}`) };
@@ -600,7 +590,7 @@ export function createLocalMcpHandler({ store, config, log }) {
           };
         }
 
-        if (toolName === 'bridge_result') {
+        if (toolName === 'dot_result') {
           const existing = store.getTask(args.task_id);
           if (!existing) {
             return { jsonrpc: '2.0', id, result: toolErr(`Task not found: ${args.task_id}`) };
@@ -622,7 +612,7 @@ export function createLocalMcpHandler({ store, config, log }) {
           };
         }
 
-        if (toolName === 'bridge_list_tasks') {
+        if (toolName === 'dot_list_tasks') {
           const tasks = store.listTasks({
             limit: args.limit ?? 20,
             status: args.status ?? null,
@@ -637,7 +627,7 @@ export function createLocalMcpHandler({ store, config, log }) {
           };
         }
 
-        if (toolName === 'bridge_subscriptions') {
+        if (toolName === 'dot_subscriptions') {
           const provider = args.provider ?? config.defaultProvider;
           const channel = args.channel ?? null;
           if (!config.enabledProviders.has(provider) || (channel !== null && typeof channel !== 'string')) {
@@ -681,7 +671,7 @@ export function createLocalMcpHandler({ store, config, log }) {
           };
         }
 
-        if (toolName === 'bridge_redeliver') {
+        if (toolName === 'dot_redeliver') {
           const task = store.getTask(args.task_id);
           if (!task) {
             return { jsonrpc: '2.0', id, result: toolErr(`Task not found: ${args.task_id}`) };
@@ -710,7 +700,7 @@ export function createLocalMcpHandler({ store, config, log }) {
           };
         }
 
-        if (toolName === 'bridge_audit_log') {
+        if (toolName === 'dot_audit_log') {
           const limit = Math.max(1, Math.min(Number(args.limit) || 50, 200));
           const taskId = args.task_id || null;
           return {
@@ -724,12 +714,16 @@ export function createLocalMcpHandler({ store, config, log }) {
           };
         }
 
+        if (['get_local_task', 'get_task_control', 'update_task_progress', 'submit_task_result'].includes(toolName)
+            || (typeof toolName === 'string' && toolName.startsWith('workspace_'))) {
+          return { jsonrpc: '2.0', id, result: toolErr(dispatcherHint('dot') + ' Worker tools require the remote connection.') };
+        }
         return jsonRpcError(id, -32601, `Unknown tool: ${String(toolName)}`);
       }
 
       return jsonRpcError(id, -32601, `Method not found: ${method}`);
     } catch (err) {
-      log?.(`Local RPC error (${method}): ${err.message}`);
+      log?.(`AGY RPC error (${method}): ${err.message}`);
       return jsonRpcError(id, -32000, err.message || 'Internal error');
     }
   };

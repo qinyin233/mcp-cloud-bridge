@@ -415,7 +415,7 @@ export function atomicWriteBuffer(targetPath, realRoot, buf, mode = null, expect
     throw new Error('Access denied: parent directory realpath escapes workspace root.');
   }
 
-  const tmpPath = path.join(realParent, `.mcpbridge.tmp.${crypto.randomBytes(8).toString('hex')}`);
+  const tmpPath = path.join(realParent, `.dotbridge.tmp.${crypto.randomBytes(8).toString('hex')}`);
   try {
     fs.writeFileSync(tmpPath, buf, { flag: 'wx', mode: 0o600 });
     if (process.platform !== 'win32') fs.chmodSync(tmpPath, permissions & 0o777);
@@ -991,7 +991,7 @@ export function mediaToMcpContentBlock({ kind, mimeType, dataBase64, pathOrName 
   return {
     type: 'resource',
     resource: {
-      uri: `mcp-cloud-bridge://media/${encodeURIComponent(pathOrName || 'file')}`,
+      uri: `dot-bridge://media/${encodeURIComponent(pathOrName || 'file')}`,
       mimeType,
       blob: dataBase64,
     },

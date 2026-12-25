@@ -7,14 +7,14 @@ import { loadConfig, redactText } from './config.mjs';
 import { BridgeStore } from './db.mjs';
 import { checkIdentities, authenticateLocal, authorizeRemote } from './identity.mjs';
 import { detectCommandShell, shutdownCommands } from './exec.mjs';
-import { createLocalMcpHandler } from './mcp-local.mjs';
-import { createRemoteMcpHandler } from './mcp-remote.mjs';
-import { RemoteSecurityGuard, isLoopbackIp } from './security.mjs';
+import { createAgyMcpHandler } from './mcp-agy.mjs';
+import { createDotMcpHandler } from './mcp-dot.mjs';
+import { DotSecurityGuard, isLoopbackIp } from './security.mjs';
 
 const DEFAULT_MAX_BODY_BYTES = 24 * 1024 * 1024; // 24 MiB
 
 function hasProxyHeaders(headers) {
-  return ['x-forwarded-for', 'x-real-ip', 'forwarded', 'cf-connecting-ip'].some((h) => h in headers);
+  return ['x-forwarded-for', 'x-real-ip', 'forwarded', 'cf-connecting-ip'].some(h => h in headers);
 }
 
 function readRawBody(req, maxBodyBytes = DEFAULT_MAX_BODY_BYTES) {
@@ -178,27 +178,27 @@ export function createBridgeServer(overrides = {}) {
   const config = loadConfig(overrides);
   checkIdentities(config, overrides.testEgress);
   const store = new BridgeStore(config.resolvedDbPath);
-  const rawLog = overrides.log || ((msg) => console.error(`[mcp-cloud-bridge ${new Date().toISOString()}] ${msg}`));
+  const rawLog = overrides.log || ((msg) => console.error(`[dot-bridge ${new Date().toISOString()}] ${msg}`));
   const log = (msg) => rawLog(redactText(msg, config.redactions));
 
-  const guard = new RemoteSecurityGuard(config.security, store);
-  const handleRemoteRpc = createRemoteMcpHandler({ store, config, log });
-  const handleLocalRpc = createLocalMcpHandler({ store, config, log });
+  const guard = new DotSecurityGuard(config.security, store);
+  const handleDotRpc = createDotMcpHandler({ store, config, log });
+  const handleAgyRpc = createAgyMcpHandler({ store, config, log });
 
-  // Listener 1: Strictly local loopback-only HTTP server for local MCP clients (/local/mcp, /health)
+  // Listener 1: Strictly local loopback-only HTTP server for Antigravity App (/agy/mcp, /health)
   const localServer = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || '/', 'http://127.0.0.1');
       const pathname = url.pathname;
 
       if (!isLoopbackIp(req.socket.remoteAddress) || hasProxyHeaders(req.headers)) {
-        sendJson(res, 403, { error: 'Forbidden: local port rejects non-loopback or proxied traffic.' });
+        sendJson(res, 403, { error: 'Forbidden: local Antigravity port rejects non-loopback or proxied traffic.' });
         return;
       }
 
-      if (pathname === '/health' || pathname === '/local/mcp' || pathname === '/local/mcp/') {
+      if (pathname === '/health' || pathname === '/agy/mcp' || pathname === '/agy/mcp/') {
         const port = req.socket.localPort;
-        const hosts = ['127.0.0.1', '[::1]', 'localhost'].map((host) => host + ':' + port);
+        const hosts = ['127.0.0.1', '[::1]', 'localhost'].map(host => host + ':' + port);
         const host = (req.headers.host || '').toLowerCase();
         if (!hosts.includes(host) || req.headers.origin !== undefined || req.url !== pathname) {
           sendJson(res, 403, { error: 'Forbidden' });
@@ -213,9 +213,8 @@ export function createBridgeServer(overrides = {}) {
         if (pathname === '/health') {
           sendJson(res, 200, {
             status: 'ok',
-            service: 'mcp-cloud-bridge',
-            providers: [...config.enabledProviders.keys()],
-            remoteTlsEnabled: Boolean(config.remoteTls?.enabled),
+            service: 'dot-bridge-mcp',
+            dotTlsEnabled: Boolean(config.dotTls?.enabled),
             allowWorkspaceWrite: config.allowWorkspaceWrite !== false,
             allowCommandExec: config.allowCommandExec !== false,
             execShell: detectCommandShell().version,
@@ -226,10 +225,7 @@ export function createBridgeServer(overrides = {}) {
           sendJson(res, 415, { error: 'Expected application/json' });
           return;
         }
-        await dispatchMcpHttp(req, res, handleLocalRpc, {
-          client,
-          maxBodyBytes: config.maxHttpBodyBytes || DEFAULT_MAX_BODY_BYTES,
-        });
+        await dispatchMcpHttp(req, res, handleAgyRpc, { client, maxBodyBytes: config.maxHttpBodyBytes || DEFAULT_MAX_BODY_BYTES });
         return;
       }
 
@@ -242,29 +238,29 @@ export function createBridgeServer(overrides = {}) {
     }
   });
 
-  // Listener 2: Dedicated remote cloud agent face (HTTP behind Cloudflare Tunnel / reverse proxy, or native TLS)
-  const remoteIsTls = Boolean(config.remoteTls?.enabled);
-  const handleRemoteHttp = async (req, res) => {
+  // Listener 2: Dedicated Cloud Dot face (HTTP for VPS TLS termination, OR native TLS 1.3/1.2 for Zero-Trust VPS TCP passthrough)
+  const dotIsTls = Boolean(config.dotTls?.enabled);
+  const handleDotHttp = async (req, res) => {
     try {
       const pre = guard.checkPreAuth(req);
       if (!pre.allowed) {
-        log(`Remote pre-auth blocked: method=${req.method} host=${req.headers.host || '-'} ip=${pre.clientIp} status=${pre.status} reason=${pre.reason}`);
+        log(`Dot pre-auth blocked: method=${req.method} host=${req.headers.host || '-'} ip=${pre.clientIp} status=${pre.status} reason=${pre.reason}`);
         if (pre.status === 404) {
-          sendStealthNotFound(res, remoteIsTls);
+          sendStealthNotFound(res, dotIsTls);
         } else {
-          sendJson(res, pre.status, { error: pre.reason }, {}, remoteIsTls);
+          sendJson(res, pre.status, { error: pre.reason }, {}, dotIsTls);
         }
         return;
       }
 
-      const remoteAuth = authorizeRemote(req, req.url, config, pre.clientIp);
-      if (!remoteAuth) {
+      const dotAuth = authorizeRemote(req, req.url, config, pre.clientIp);
+      if (!dotAuth) {
         // Never log a raw request target: it may contain partial or encoded credentials.
         guard.recordAuthFailure(pre.clientIp);
         if (config.security?.stealth404 !== false) {
-          sendStealthNotFound(res, remoteIsTls);
+          sendStealthNotFound(res, dotIsTls);
         } else {
-          sendJson(res, 401, { error: 'Unauthorized' }, {}, remoteIsTls);
+          sendJson(res, 401, { error: 'Unauthorized' }, {}, dotIsTls);
         }
         return;
       }
@@ -272,32 +268,32 @@ export function createBridgeServer(overrides = {}) {
       await dispatchMcpHttp(
         req,
         res,
-        handleRemoteRpc,
-        { ...remoteAuth, clientIp: pre.clientIp, log, maxBodyBytes: config.maxHttpBodyBytes || DEFAULT_MAX_BODY_BYTES },
-        remoteIsTls
+        handleDotRpc,
+        { ...dotAuth, clientIp: pre.clientIp, log, maxBodyBytes: config.maxHttpBodyBytes || DEFAULT_MAX_BODY_BYTES },
+        dotIsTls
       );
     } catch (err) {
-      log(`Unhandled remote HTTP error: ${err?.message || err}`);
+      log(`Unhandled Dot HTTP error: ${err?.message || err}`);
       if (!res.headersSent) {
-        sendJson(res, 500, { error: 'Internal Server Error' }, {}, remoteIsTls);
+        sendJson(res, 500, { error: 'Internal Server Error' }, {}, dotIsTls);
       }
     }
   };
 
-  let remoteServer;
-  if (remoteIsTls) {
-    const cert = overrides.remoteTlsCert || fs.readFileSync(config.remoteTls.resolvedCertPath);
-    const key = overrides.remoteTlsKey || fs.readFileSync(config.remoteTls.resolvedKeyPath);
-    remoteServer = https.createServer(
+  let dotServer;
+  if (dotIsTls) {
+    const cert = overrides.dotTlsCert || fs.readFileSync(config.dotTls.resolvedCertPath);
+    const key = overrides.dotTlsKey || fs.readFileSync(config.dotTls.resolvedKeyPath);
+    dotServer = https.createServer(
       {
         cert,
         key,
-        minVersion: config.remoteTls.minVersion || 'TLSv1.2',
+        minVersion: config.dotTls.minVersion || 'TLSv1.2',
       },
-      handleRemoteHttp
+      handleDotHttp
     );
   } else {
-    remoteServer = http.createServer(handleRemoteHttp);
+    dotServer = http.createServer(handleDotHttp);
   }
 
   return {
@@ -305,7 +301,7 @@ export function createBridgeServer(overrides = {}) {
     store,
     guard,
     localServer,
-    remoteServer,
+    dotServer,
     async start() {
       await new Promise((resolve, reject) => {
         localServer.once('error', reject);
@@ -313,8 +309,8 @@ export function createBridgeServer(overrides = {}) {
       });
       try {
         await new Promise((resolve, reject) => {
-          remoteServer.once('error', reject);
-          remoteServer.listen(config.remotePort, config.host, resolve);
+          dotServer.once('error', reject);
+          dotServer.listen(config.dotPort, config.host, resolve);
         });
       } catch (err) {
         await new Promise((r) => localServer.close(r));
@@ -323,8 +319,8 @@ export function createBridgeServer(overrides = {}) {
       store.scheduler.start();
       return {
         local: localServer.address(),
-        remote: remoteServer.address(),
-        remoteProtocol: remoteIsTls ? 'https' : 'http',
+        dot: dotServer.address(),
+        dotProtocol: dotIsTls ? 'https' : 'http',
       };
     },
     async stop() {
@@ -332,40 +328,39 @@ export function createBridgeServer(overrides = {}) {
       await shutdownCommands();
       await Promise.all([
         new Promise((r) => localServer.close(() => r())),
-        new Promise((r) => remoteServer.close(() => r())),
+        new Promise((r) => dotServer.close(() => r())),
       ]);
       store.close();
     },
   };
 }
 
-const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+const isMain = import.meta.main ?? (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1]));
 if (isMain) {
   const instance = createBridgeServer();
   instance.start().then((addrs) => {
     const { config } = instance;
-    const localUrl = `http://${addrs.local.address}:${addrs.local.port}/local/mcp`;
-    const remoteLocal = `${addrs.remoteProtocol}://${addrs.remote.address}:${addrs.remote.port}`;
-    const enabled = [...config.enabledProviders.keys()];
+    const agyUrl = `http://${addrs.local.address}:${addrs.local.port}/agy/mcp`;
+    const dotLocal = `${addrs.dotProtocol}://${addrs.dot.address}:${addrs.dot.port}`;
     console.error('================================================================');
-    console.error(`mcp-cloud-bridge v${version} started (dual authenticated loopback listeners)`);
+    console.error(`dot-bridge-mcp v${version} started (authenticated loopback listeners)`);
     console.error(`  Config file : ${config.configPath}${config.createdConfigFile ? ' (created)' : ''}`);
     console.error(`  SQLite DB   : ${config.resolvedDbPath}`);
-    console.error(`  Local Port  : ${localUrl}  (loopback-only, never tunneled)`);
-    console.error(`  Remote Port : ${remoteLocal}/<provider>/<secret>/mcp  (tunnel this port ONLY)`);
-    console.error(`  Remote TLS  : ${config.remoteTls.enabled ? 'ENABLED (end-to-end TLS passthrough ready)' : 'disabled (terminated at tunnel/proxy)'}`);
+    console.error(`  AGY Port    : ${agyUrl}  (loopback-only, never tunneled)`);
+    console.error(`  Dot Port    : ${dotLocal}/dot/<secret>/mcp  (tunnel this port ONLY)`);
+    console.error(`  Dot TLS     : ${config.dotTls.enabled ? 'ENABLED (end-to-end TLS passthrough ready)' : 'disabled (expecting VPS HTTPS proxy)'}`);
     console.error(`  Write Mode  : ${config.allowWorkspaceWrite ? 'opt-in per task (allow_write=true)' : 'globally disabled'}`);
     console.error(`  Exec Mode   : ${config.allowCommandExec ? `opt-in per task (allow_exec=true, shell=${detectCommandShell().version})` : 'globally disabled'}`);
     console.error(`  Stealth 404 : ${config.security.stealth404 ? 'on' : 'off'} | Rate limit: ${config.security.rateLimitPerMinute}/min | Auth ban: ${config.security.authFailThreshold} fails -> ${config.security.authBanMinutes}m`);
-    console.error(`  Providers   : ${enabled.join(', ')} (default: ${config.defaultProvider})`);
+    console.error('  Providers   : ' + [...config.enabledProviders.keys()].join(', '));
     if (config.publicBaseUrl) {
       const cleanPublic = config.publicBaseUrl.replace(/\/+$/, '');
-      console.error(`  Public Base : ${cleanPublic}/<provider>/<secret>/mcp`);
+      console.error(`  Public Base : ${cleanPublic}/dot/<bridgeSecret>/mcp`);
     }
     console.error(`  Defaults    : model=${config.defaultModel}, effort=${config.defaultReasoningEffort}`);
     console.error('================================================================');
   }).catch((err) => {
-    console.error('Failed to start mcp-cloud-bridge:', err);
+    console.error('Failed to start dot-bridge-mcp:', err);
     process.exit(1);
   });
 

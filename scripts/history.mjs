@@ -5,7 +5,7 @@ import { loadConfig, PROJECT_ROOT } from '../src/config.mjs';
 import { manageHistory } from '../src/history.mjs';
 
 const {values} = parseArgs({ options: {days: {type:'string',default:'90'},apply:{type:'boolean',default:false}} });
-const configPath = process.env.MCP_BRIDGE_CONFIG || PROJECT_ROOT + '/config.json';
+const configPath = process.env.DOT_BRIDGE_CONFIG || PROJECT_ROOT + '/config.json';
 if (!fs.existsSync(configPath)) throw Error('Missing bridge configuration.');
 const {resolvedDbPath} = loadConfig({configPath,skipPersistConfig:true});
 if (!fs.existsSync(resolvedDbPath)) throw Error('Bridge database does not exist.');

@@ -1,21 +1,20 @@
-# Contributing to `mcp-cloud-bridge`
+# Contributing to dot-bridge-mcp
 
-Contributions are welcome!
+Development takes place in [qinyin233/mcp-cloud-bridge](https://github.com/qinyin233/mcp-cloud-bridge). See the [README](./README.md) and [security policy](./SECURITY.md) before changing routing, permissions or execution.
 
-## Development Setup
+## Run tests
 
-Requirements:
-- Node.js `>= 22.22.1` (Node 24 LTS recommended; uses built-in `node:sqlite` with zero third-party npm dependencies).
+Use Node.js 22.22.1 or later, npm and Git. On Windows install PowerShell 7. The project uses built-in SQLite and has no third-party npm dependencies. In a separate checkout run the following command.
 
-Run the full test suite:
-
-```bash
+```sh
 npm test
 ```
 
-## Guidelines
+Use temporary workspaces, synthetic credentials, disposable client profiles and local test callbacks. Never run setup against your everyday client profile for a test. Keep a developer checkout separate from a running service. No public tunnel or production task is needed for the test suite.
 
-1. **Keep zero runtime dependencies**: Do not add third-party packages to `dependencies` unless strictly necessary and discussed first.
-2. **Preserve vendor neutrality**: Avoid hardcoding specific cloud providers, model names, or local IDE client assumptions into core routing or protocol logic. Provider-specific defaults belong in configuration (`config.example.json`, `deploy/egress.json`, and documentation).
-3. **Maintain cross-platform compatibility**: Changes and tests must pass on both Linux/macOS and Windows (verified by GitHub Actions CI).
-4. **Never compromise fail-closed security defaults**: Any change touching authentication, routing, webhooks, workspace paths, or command execution must include regression tests in `test/security.test.mjs` or the corresponding focused suite (deployment, history, isolation, exploration, groups, acceptance or jobs). Run `npm test` for the full matrix.
+## Prepare a change
+
+- Include a focused regression test for the behavior you change. Run the full suite and identify which of Windows, Linux and macOS you checked. Leave other platforms explicitly unverified until CI confirms them.
+- Keep `dot_dispatch` and management tools on `/agy/mcp` only. Cover authentication failures, provider boundaries, invalid inputs and state transitions when changing security-sensitive behavior. Preserve the native Dot execution contract and report capability gaps for optional providers.
+- Keep [English](./README.md) and [Chinese](./README.zh-CN.md) installation instructions aligned. Update the [local skill](./skills/dot-subagents/SKILL.md) and [Dot subscription prompt](./docs/cloud-agent-prompt.md) when changing tools or event handling.
+- Inspect the complete diff and any artifacts for private URLs, credentials, machine-specific paths, logs, databases and configuration. Use reserved example hosts. Report security issues privately.

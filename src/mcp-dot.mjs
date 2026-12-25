@@ -1,4 +1,4 @@
-import { cancelHint, claimHint, remoteInstructions, workerPolicy } from './event-routing.mjs';
+import { cancelHint, claimHint, remoteInstructions, workerHint, workerPolicy } from './event-routing.mjs';
 import { remoteSharingTools, runSharingTool, sharingSummary } from './sharing.mjs';
 import { beginAcceptanceCheck, acceptanceInfo } from './acceptance.mjs';
 import { dependencies } from './scheduler.mjs';
@@ -116,11 +116,11 @@ const SUPPORTED_EVENT_NAMES = new Set(EVENT_DEFINITIONS.map((e) => e.name));
 export { deriveSuggestedTaskName } from './continuation.mjs';
 const jobNames = new Set(jobTools.map(t => t.name));
 
-const REMOTE_TOOLS = [
+const DOT_TOOLS = [
   controlTool, ...jobTools, ...explorationTools, ...remoteSharingTools,
   {
     name: 'get_local_task',
-    description: 'Fetch prompt, credentials, continuation and execution_contract on local_task.created. ' + claimHint,
+    description: workerHint + ' Fetch prompt, credentials, continuation and execution_contract. ' + claimHint,
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -142,7 +142,7 @@ const REMOTE_TOOLS = [
   {
     name: 'update_task_progress',
     description:
-      'Optional progress heartbeat to report that a remote agent or subagent is actively working on this task.',
+      'Optional progress heartbeat to report that the requested subagent has been spawned and is actively working.',
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -154,14 +154,14 @@ const REMOTE_TOOLS = [
       properties: {
         task_id: { type: 'string' },
         submit_token: { type: 'string', description: 'submit_token returned by get_local_task.' },
-        note: { type: 'string', description: 'Short status update (e.g., "Worker started; running tests").' },
+        note: { type: 'string', description: 'Short status update (e.g., "Spawned gpt-6.2-astra max subagent").' },
         handoff: HANDOFF_SCHEMA,
         ack_control_id: { type:'integer', minimum:1 },
         actual_model: { type: 'string' },
         actual_effort: { type: 'string' },
         subagent_name: {
           type: 'string',
-          description: 'Optional remote subagent/session handle spawned or reused for this task so subsequent bridge_followup turns can locate it.',
+          description: 'Native Dot subagent name/handle spawned or reused for this task so subsequent dot_followup turns can locate it.',
         },
       },
       required: ['task_id', 'submit_token', 'note'],
@@ -171,7 +171,7 @@ const REMOTE_TOOLS = [
   {
     name: 'submit_task_result',
     description:
-      'Submit the final output back to the local agent. Write-once on completion: once completed, subsequent overwrites are rejected to preserve verbatim output.',
+      'Submit the final native output of the spawned subagent back to the local Antigravity App. Write-once on completion: once completed, subsequent overwrites are rejected to preserve verbatim subagent output.',
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -187,39 +187,39 @@ const REMOTE_TOOLS = [
         status: {
           type: 'string',
           enum: ['completed', 'failed'],
-          description: 'Use "failed" if the requested model/effort or task execution could not be satisfied; never silently downgrade.',
+          description: 'Use "failed" if the required model/effort subagent could not be launched; never silently downgrade.',
         },
         raw_result: {
           type: 'string',
-          description: 'Verbatim, unmodified final output (required when status="completed").',
+          description: 'Verbatim, unmodified output from the subagent (required when status="completed").',
         },
         actual_model: {
           type: 'string',
-          description: 'Actual model used by the remote agent or subagent (required if a specific required_model was requested).',
+          description: 'Actual model used by the subagent (e.g., "gpt-6.2-astra").',
         },
         actual_effort: {
           type: 'string',
-          description: 'Actual reasoning effort used (required if a specific required_reasoning_effort was requested).',
+          description: 'Actual reasoning effort used by the subagent (e.g., "max").',
         },
         submitted_by: {
           type: 'string',
-          enum: ['subagent', 'remote_agent', 'parent_verbatim'],
-          description: 'Use "subagent" when a spawned subagent submits directly, "remote_agent" when the primary remote agent executes and submits directly, or "parent_verbatim" when an orchestrator forwards a subagent output verbatim.',
+          enum: ['subagent', 'parent_verbatim'],
+          description: 'Use "subagent" when the subagent calls this tool directly, or "parent_verbatim" when parent Dot copies the subagent output verbatim.',
         },
         subagent_name: {
           type: 'string',
-          description: 'Optional remote subagent/session handle that produced this result (saved to enable Layer-1 session reuse on follow-ups).',
+          description: 'Native Dot subagent name/handle that produced this result (saved to enable Layer-1 subagent reuse on follow-ups).',
         },
         reused_subagent: {
           type: 'boolean',
-          description: 'For follow-up tasks: true if the original remote session/subagent continued the session, false if a fresh worker resumed from checkpoint.',
+          description: 'For follow-up tasks: true if the original native subagent continued the session, false if a fresh subagent resumed from checkpoint.',
         },
         error: {
           type: 'string',
           description: 'Error details when status="failed".',
         },
       },
-      required: ['task_id', 'submit_token', 'status', 'submitted_by'],
+      required: ['task_id', 'submit_token', 'status', 'actual_model', 'actual_effort', 'submitted_by'],
       additionalProperties: false,
     },
   },
@@ -371,7 +371,7 @@ const REMOTE_TOOLS = [
   {
     name: 'workspace_run_command',
     description:
-      'Execute a local Windows PowerShell (or POSIX sh) command inside the workspace bound to task_id (e.g., create .venv via uv/python, install dependencies, run pytest/scripts). Only enabled when the task was explicitly dispatched with allow_exec=true. Requires submit_token. Runs with scrubbed environment variables, cwd confined to workspace, process-tree timeout cleanup, output size cap, and full audit logging.',
+      'Remote worker only. For new work use dot_dispatch on the local dispatcher. Execute a local Windows PowerShell (or POSIX sh) command inside the workspace bound to task_id (e.g., create .venv via uv/python, install dependencies, run pytest/scripts). Only enabled when the task was explicitly dispatched with allow_exec=true. Requires submit_token. Runs with scrubbed environment variables, cwd confined to workspace, process-tree timeout cleanup, output size cap, and full audit logging.',
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -562,8 +562,8 @@ function getExecutableTask(store, config, taskId, submitToken, clientIp) {
   return task;
 }
 
-export function createRemoteMcpHandler({ store, config, log }) {
-  return includeControls(store, async function handleRemoteRpc(message, { provider, clientIp = null } = {}) {
+export function createDotMcpHandler({ store, config, log }) {
+  return includeControls(store, async function handleDotRpc(message, { provider, clientIp = null } = {}) {
     if (!config.enabledProviders.has(provider)) return jsonRpcError(message?.id, -32600, 'Unknown provider.');
     const principal = principalFor(provider);
     if (!message || typeof message !== 'object' || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
@@ -594,7 +594,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
               events: {},
             },
             serverInfo: {
-              name: 'mcp-cloud-bridge-remote',
+              name: 'dot-bridge-cloud',
               version,
             },
           },
@@ -616,7 +616,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
               events: {},
             },
             serverInfo: {
-              name: 'mcp-cloud-bridge-remote',
+              name: 'dot-bridge-cloud',
               version,
             },
             instructions: remoteInstructions(),
@@ -749,7 +749,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
           jsonrpc: '2.0',
           id,
           result: {
-            tools: REMOTE_TOOLS,
+            tools: DOT_TOOLS,
           },
         };
       }
@@ -769,6 +769,12 @@ export function createRemoteMcpHandler({ store, config, log }) {
       if (method === 'tools/call') {
         const toolName = params?.name;
         const args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+
+        // Static routing guidance only. Never resolve a local tool or inspect a task for these calls.
+        if ((typeof toolName === 'string' && toolName.startsWith('dot_'))
+            || (args.task_id === undefined && DOT_TOOLS.some(tool => tool.name === toolName))) {
+          return { jsonrpc: '2.0', id, result: toolErr(workerHint) };
+        }
 
         // The authenticated route is the only source of identity. Do not trust a
         // provider supplied in JSON-RPC arguments, metadata or a subscription filter.
@@ -923,15 +929,16 @@ export function createRemoteMcpHandler({ store, config, log }) {
               verification: 'Run required_checks exactly from the workspace root after final edits, generators first. Verify required_files. Wait for all commands or stop unwanted jobs before completion, even without criteria. On waiting_for_commands wait or stop, then resubmit. On repair=true follow the repair instruction on this task. Report a failure if blocked. Stop on accepted=true, cancellation or revoked access.',
               required_model: task.requiredModel,
               required_reasoning_effort: task.requiredEffort,
-              forbid_silent_downgrade: task.requiredModel !== 'auto' || task.requiredEffort !== 'auto',
+              must_use_subagent: true,
+              forbid_silent_downgrade: true,
               return_mode: 'verbatim',
               report_subagent_name: true,
               preferred_submission:
-                'Execute the task directly (submitted_by="remote_agent") or delegate to a native subagent matching required_model/required_reasoning_effort (submitted_by="subagent"), passing prompt, context, task_id, and submit_token unchanged. Include subagent_name and (for follow-ups) reused_subagent when applicable.',
+                'Spawn (or reuse on follow-up) a native subagent with exact required_model and required_reasoning_effort, passing prompt, context, task_id, and submit_token unchanged. Prefer having the subagent call submit_task_result directly with submitted_by="subagent", subagent_name, and (for follow-ups) reused_subagent.',
               fallback_submission:
-                'If a spawned subagent cannot call bridge MCP tools directly, the orchestrator MUST copy the subagent output verbatim (zero edits, zero summaries, zero extra framing) into raw_result with submitted_by="parent_verbatim".',
+                'If the spawned subagent cannot access dot-bridge tools, parent Dot MUST copy the subagent output verbatim (zero edits, zero summaries, zero extra framing) into raw_result with submitted_by="parent_verbatim".',
               failure_policy:
-                'If unable to satisfy a specific required_model or required_reasoning_effort (when not "auto"), call submit_task_result with status="failed" and explain why instead of silently downgrading.',
+                'If unable to launch the required model/effort subagent, call submit_task_result with status="failed" and explain why instead of downgrading.',
               concurrency_policy: workerPolicy,
               workspace_access: !hasWorkspace
                 ? 'none'
@@ -1305,7 +1312,7 @@ export function createRemoteMcpHandler({ store, config, log }) {
 
       return jsonRpcError(id, -32601, `Method not found: ${method}`);
     } catch (err) {
-      log?.(`Remote RPC error (${method}): ${err.message}`);
+      log?.(`Dot RPC error (${method}): ${err.message}`);
       return jsonRpcError(id, -32000, err.message || 'Internal error');
     }
   });

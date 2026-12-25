@@ -6,41 +6,13 @@ import os from 'node:os';
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { createBridgeServer } from '../src/server.mjs';
-import { loadConfig } from '../src/config.mjs';
-import { checkIdentities, principalFor } from '../src/identity.mjs';
+import { principalFor } from '../src/identity.mjs';
 import { signStandardWebhook } from '../src/webhooks.mjs';
-
-test('first start uses example routes and preserves a custom provider on restart', (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-config-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const configPath = path.join(dir, 'config.json');
-  const first = loadConfig({ configPath });
-  checkIdentities(first);
-  assert.equal(first.createdConfigFile, true);
-  assert.deepEqual([...first.enabledProviders.keys()], ['provider_a']);
-  assert.equal(first.defaultProvider, 'provider_a');
-  assert.deepEqual(first.egress.provider_a, ['192.0.2.0/24']);
-  for (const settings of Object.values(first.providers)) {
-    assert.equal(settings.defaultModel, 'auto');
-    assert.equal(settings.defaultReasoningEffort, 'auto');
-    assert.ok(settings.allowedWebhookHosts.every((host) => host.endsWith('.example.com')));
-  }
-  const custom = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-  custom.defaultProvider = 'lab-east';
-  custom.providers = { 'lab-east': { ...custom.providers.provider_a, defaultModel: 'lab-model' } };
-  fs.writeFileSync(configPath, JSON.stringify(custom));
-  const next = loadConfig({ configPath });
-  checkIdentities(next);
-  assert.equal(next.createdConfigFile, false);
-  assert.equal(next.defaultProvider, 'lab-east');
-  assert.deepEqual(next.providers, custom.providers);
-  assert.deepEqual(next.localTokens, custom.localTokens);
-});
 
 async function loopback(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-roundtrip-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const provider = 'lab-east';
+  const provider = 'dot';
   const key = () => randomBytes(32).toString('hex');
   const secret = key(),
     token = key(),
@@ -63,9 +35,8 @@ async function loopback(t) {
   const bridge = createBridgeServer({
     skipPersistConfig: true,
     localPort: 0,
-    remotePort: 0,
-    defaultProvider: provider,
-    providers: { [provider]: { enabled: true, secret } },
+    dotPort: 0,
+    bridgeSecret: secret,
     dbPath: ':memory:',
     host: '127.0.0.1',
     allowLocalWebhook: true,
@@ -74,7 +45,7 @@ async function loopback(t) {
     security: { trustLocalProxy: false, expectedPublicHost: '' },
     log: () => {},
   });
-  const { local, remote } = await bridge.start();
+  const { local, dot: remote } = await bridge.start();
   t.after(() => bridge.stop());
   const url = 'http://127.0.0.1:';
   bridge.store.upsertSubscription({
@@ -86,7 +57,7 @@ async function loopback(t) {
     refreshBefore: null,
   });
   const rpc = async (isLocal, method, params = {}) => {
-    const target = isLocal ? local.port + '/local/mcp' : remote.port + '/' + provider + '/' + secret + '/mcp';
+    const target = isLocal ? local.port + '/agy/mcp' : remote.port + '/' + provider + '/' + secret + '/mcp';
     const res = await fetch(url + target, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...(isLocal ? { Authorization: 'Bearer ' + token } : {}) },
@@ -103,7 +74,7 @@ async function loopback(t) {
     assert.ok(!r.isError, o.error);
     return o;
   };
-  const send = (name, args) => call(true, 'bridge_' + name, args);
+  const send = (name, args) => call(true, 'dot_' + name, args);
   const use = (name, args) => call(false, name, args);
   const subscribe = () =>
     bridge.store.upsertSubscription({
@@ -114,11 +85,11 @@ async function loopback(t) {
       secret: webhook,
       refreshBefore: null,
     });
-  return { root, send, use, rpc, events, subscribe, provider };
+  return { root, send, use, rpc, events, subscribe };
 }
 
 test('loopback MCP round trip: signed control, review, apply, background verification and handoff', async (t) => {
-  const { root, send, use, rpc, events, provider } = await loopback(t);
+  const { root, send, use, rpc, events } = await loopback(t);
   const tools = (await rpc(false, 'tools/list')).tools.map((t) => t.name);
   for (const name of ['get_task_control', 'workspace_exec_start', 'workspace_apply_patch', 'workspace_diagnostics'])
     assert.ok(tools.includes(name));
@@ -162,8 +133,6 @@ test('loopback MCP round trip: signed control, review, apply, background verific
     handoff: { verification: '42' },
   });
   const end = await send('result', { task_id });
-  assert.equal(end.provider, provider);
-  assert.equal(end.policy_ok, true);
   assert.deepEqual(end.handoff, { goal: 'use 42', verification: '42' });
   assert.equal(end.workspace_commands.length, 1);
   assert.equal(end.workspace_writes.length, 1);

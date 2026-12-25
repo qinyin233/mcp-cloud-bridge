@@ -122,7 +122,7 @@ test('sync and background commands share quota and inherited execution controls'
   const args = { command: sleep, idempotency_key: 'long' };
   await assert.rejects(call('start', { ...args, command: 'Get-Content ~/.ssh/id_rsa' }), /blocked/);
   await assert.rejects(call('start', { ...args, rel_cwd: '..' }), /escapes/);
-  await assert.rejects(call('start', { ...args, env: { PROVIDER_API_KEY: 'synthetic' } }), /blocked/);
+  await assert.rejects(call('start', { ...args, env: { OPENAI_API_KEY: 'synthetic' } }), /blocked/);
   const { job_id } = await call('start', args);
   await assert.rejects(call('start', { ...args, idempotency_key: 'next' }), /limit/);
   await assert.rejects(

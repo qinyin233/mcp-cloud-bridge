@@ -5,13 +5,13 @@ import net from 'node:net';
 export function partition(ranges) {
   const addresses = ranges.map((cidr) => (net.isIPv4(cidr.split('/')[0]) ? cidr.replace(/\/32$/, '') : cidr));
   if (addresses.join(' ').length <= 3600) return [{ addresses }];
-  if (ranges.some((cidr) => !net.isIPv4(cidr.split('/')[0]) || Number(cidr.split('/')[1]) < 8)) {
-    throw new Error('Cannot partition this feed at /8 boundaries. Use a Cloudflare account IP list.');
+  if (ranges.some(cidr => !net.isIPv4(cidr.split('/')[0]) || Number(cidr.split('/')[1]) < 8)) {
+    throw new Error('Cannot partition this feed at /8 boundaries. Use an account IP list.');
   }
   let best;
   for (let i = 1; i < 256; i++) {
-    const left = addresses.filter((ip) => parseInt(ip, 10) < i);
-    const right = addresses.filter((ip) => parseInt(ip, 10) >= i);
+    const left = addresses.filter(ip => parseInt(ip, 10) < i);
+    const right = addresses.filter(ip => parseInt(ip, 10) >= i);
     const length = Math.max(left.join(' ').length, right.join(' ').length);
     if (!best || length < best.length) best = { left, right, length, split: i };
   }
@@ -32,10 +32,10 @@ export function partition(ranges) {
 }
 
 export function buildRules(config) {
-  if (!config.egress) throw new Error('Cloudflare proxy mode required.');
+  if (!config.egress) throw new Error('Cloudflare mode required.');
   const host = config.security.expectedPublicHost.toLowerCase();
   const enabled = [...config.enabledProviders.keys()];
-  const route = (p) => 'starts_with(http.request.uri.path, "/' + p + '/")';
+  const route = p => 'starts_with(http.request.uri.path, "/' + p + '/")';
   const unknown = 'not (' + enabled.map(route).join(' or ') + ')';
   const rules = [];
   for (const name of enabled) {
@@ -49,10 +49,8 @@ export function buildRules(config) {
       const expression = '(http.host eq "' + host + '" and (' + fallback + '(' + parts.join(' and ') + ')))';
       if (expression.length > 4096 || !bucket.addresses.length) throw new Error('WAF expression limit exceeded.');
       rules.push({
-        description: 'mcp-cloud-bridge ' + host + ' ' + name + ' ' + (index + 1),
-        action: 'block',
-        expression,
-        enabled: true,
+        description: 'dot-bridge ' + host + ' ' + name + ' ' + (index + 1),
+        action: 'block', expression, enabled: true,
       });
     }
   }
