@@ -1,17 +1,29 @@
 # A PID alone is never proof of ownership. Refuse legacy records for live processes.
-function Assert-BridgeInstance {
+function Test-BridgeInstance {
   param($Process, $Record, [string]$Name)
   $entry = if ($Name -eq 'bridge') { Join-Path $projectRoot 'src\server.mjs' } else { Join-Path $projectRoot 'cloudflared\config.yml' }
   $image = if ($Name -eq 'bridge') { 'node.exe' } else { 'cloudflared.exe' }
   $idNumber = $Process.Id
   $live = Get-CimInstance Win32_Process -Filter "ProcessId = $idNumber" -ErrorAction Stop
   $token = '(?i)(?:^|\s)(?:"' + [regex]::Escape($entry) + '"|' + [regex]::Escape($entry) + ')(?=\s|$)'
-  if ($Process.HasExited -or $Process.Path -ne $Record.image -or
-      $Process.StartTime.ToUniversalTime().Ticks.ToString() -ne $Record.started -or
+  if ($Process.HasExited -or !$live -or !$Process.StartTime -or
       $Record.pid -ne $idNumber -or $Record.entry -ne $entry -or
+      $Record.started -notmatch '^[1-9][0-9]{17}$' -or
+      [IO.Path]::GetFileName($Record.image) -ne $image) {
+    throw "Unverified $Name process record. No stop requested."
+  }
+  $started = $Process.StartTime.ToUniversalTime().Ticks
+  # Windows reuses PIDs. A different, newer executable cannot be our saved
+  # process. Treat the record as stale without touching its current owner.
+  if ($started -gt [long]$Record.started -and $live.Name -and $live.Name -ne $image) {
+    Write-Verbose "Ignoring stale $Name PID $idNumber, now used by $($live.Name)."
+    return $false
+  }
+  if ($Process.Path -ne $Record.image -or $started.ToString() -ne $Record.started -or
       $live.Name -ne $image -or $live.ExecutablePath -ne $Record.image -or $live.CommandLine -notmatch $token) {
     throw "Unverified $Name process identity. No stop requested."
   }
+  return $true
 }
 
 function Get-BridgeInstance {
@@ -27,8 +39,7 @@ function Get-BridgeInstance {
     throw "Unverified $Name process. Check this legacy instance before upgrading."
   }
   $record = Get-Content -Raw -LiteralPath $recordFile -Encoding UTF8 | ConvertFrom-Json
-  Assert-BridgeInstance $liveProcess $record $Name
-  return $liveProcess
+  if (Test-BridgeInstance $liveProcess $record $Name) { return $liveProcess }
 }
 
 function Save-BridgeInstance {
@@ -39,7 +50,9 @@ function Save-BridgeInstance {
     started = $Process.StartTime.ToUniversalTime().Ticks.ToString()
     entry = $Entry
   }
-  Assert-BridgeInstance $Process $record $Name
+  if (!(Test-BridgeInstance $Process $record $Name)) {
+    throw "Cannot save stale $Name process identity."
+  }
   $record | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dataDir "$Name.instance.json") -Encoding UTF8
   $Process.Id | Set-Content -LiteralPath (Join-Path $dataDir "$Name.pid") -Encoding ASCII
 }

@@ -359,6 +359,33 @@ if (windows) {
     assert.ok(fs.existsSync(pidFile));
   });
 
+  test('Windows ignores a recycled PID owned by a newer unrelated process without stopping it', t => {
+    const { run } = fixture(t);
+    const command = [
+      "$ErrorActionPreference = 'Stop'",
+      "$projectRoot = (Get-Location).Path",
+      "$dataDir = Join-Path $projectRoot 'data'",
+      '. ./' + windowsDir + '/instance.ps1',
+      "function Stop-Process { throw 'Unrelated process targeted' }",
+      "$original = Get-Process -Id $PID",
+      "foreach ($name in 'cloudflared','bridge') {",
+      "  $exe = if ($name -eq 'bridge') { 'node.exe' } else { 'cloudflared.exe' }",
+      "  $entry = if ($name -eq 'bridge') { 'src\\server.mjs' } else { 'cloudflared\\config.yml' }",
+      "  $record = @{ pid=$PID; image=(Join-Path $projectRoot $exe); entry=(Join-Path $projectRoot $entry); started=$original.StartTime.ToUniversalTime().AddMinutes(-5).Ticks.ToString() }",
+      '  Set-Content -LiteralPath "./data/$name.pid" -Value $PID',
+      '  $record | ConvertTo-Json | Set-Content -LiteralPath "./data/$name.instance.json"',
+      "  if ($null -ne (Get-BridgeInstance $name)) { throw 'Stale instance returned' }",
+      "}",
+      '& ./' + windowsDir + '/stop-local.ps1',
+      "if ($original.HasExited) { throw 'Unrelated process exited' }",
+      "Write-Output 'Recycled PIDs ignored'",
+    ].join('\n');
+    const result = run('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', command]);
+    ok(result);
+    assert.match(result.stdout, /Recycled PIDs ignored/);
+    assert.doesNotMatch(result.stderr, /Unrelated process targeted/);
+  });
+
   test('Windows verifies the saved entry point and process creation time', t => {
     const { run } = fixture(t);
     const command = [

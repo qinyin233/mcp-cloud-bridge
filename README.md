@@ -1,6 +1,6 @@
 # Dot Bridge MCP
 
-**English** | [简体中文](./README.zh-CN.md) · [Download v1.6.0](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.6.0) · [Quick start](#quick-start) · [First task](#5-bind-dot-and-send-a-first-task) · [Quiet waiting](#quiet-waiting) · [Choose a model](#choose-a-model-and-reasoning-effort) · [Agent guide](#agent-guide) · [Local skill](./skills/dot-subagents/SKILL.md) · [Cloud subscription prompt](./docs/cloud-agent-prompt.md) · [Security](./SECURITY.md)
+**English** | [简体中文](./README.zh-CN.md) · [Download v1.6.1](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.6.1) · [Quick start](#quick-start) · [First task](#5-bind-dot-and-send-a-first-task) · [Quiet waiting](#quiet-waiting) · [Choose a model](#choose-a-model-and-reasoning-effort) · [Agent guide](#agent-guide) · [Local skill](./skills/dot-subagents/SKILL.md) · [Cloud subscription prompt](./docs/cloud-agent-prompt.md) · [Security](./SECURITY.md)
 
 Delegate tasks from Codex or another local MCP client to native **ChatGPT Dot** subagents. For each task, choose a model and reasoning effort, limit workspace access, track progress and review the result. You can also run a group of tasks in parallel and follow up with the same subagent.
 
@@ -27,40 +27,40 @@ flowchart LR
 
 ## Quick start
 
-### 1. Download and verify v1.6.0
+### 1. Download and verify v1.6.1
 
 Use **Node.js 22.22.1 or later**, npm and Git. Windows also requires PowerShell 7 (`pwsh`). The bridge uses the SQLite module built into Node.js. You can run it without compiling code or installing third-party npm dependencies.
 
-**Download one archive** and [SHA256SUMS.txt](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.0/SHA256SUMS.txt) from the [v1.6.0 release](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.6.0). Save them in a private directory. Both packages include the [agent skill](./skills/dot-subagents/SKILL.md) and [background helper](./scripts/wait-task.mjs) for [quiet waiting](#quiet-waiting).
+**Download one archive** and [SHA256SUMS.txt](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.1/SHA256SUMS.txt) from the [v1.6.1 release](https://github.com/qinyin233/mcp-cloud-bridge/releases/tag/v1.6.1). Save them in a private directory. Both packages include the [agent skill](./skills/dot-subagents/SKILL.md) and [background helper](./scripts/wait-task.mjs) for [quiet waiting](#quiet-waiting).
 
 | Platform | Download | Check SHA-256 |
 |---|---|---|
-| Windows | [dot-bridge-mcp-1.6.0.zip](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.0/dot-bridge-mcp-1.6.0.zip) | `Get-FileHash -Algorithm SHA256 ./dot-bridge-mcp-1.6.0.zip` |
-| macOS | [dot-bridge-mcp-1.6.0.tar.gz](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.0/dot-bridge-mcp-1.6.0.tar.gz) | `shasum -a 256 dot-bridge-mcp-1.6.0.tar.gz` |
-| Linux | [dot-bridge-mcp-1.6.0.tar.gz](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.0/dot-bridge-mcp-1.6.0.tar.gz) | `sha256sum dot-bridge-mcp-1.6.0.tar.gz` |
+| Windows | [dot-bridge-mcp-1.6.1.zip](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.1/dot-bridge-mcp-1.6.1.zip) | `Get-FileHash -Algorithm SHA256 ./dot-bridge-mcp-1.6.1.zip` |
+| macOS | [dot-bridge-mcp-1.6.1.tar.gz](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.1/dot-bridge-mcp-1.6.1.tar.gz) | `shasum -a 256 dot-bridge-mcp-1.6.1.tar.gz` |
+| Linux | [dot-bridge-mcp-1.6.1.tar.gz](https://github.com/qinyin233/mcp-cloud-bridge/releases/download/v1.6.1/dot-bridge-mcp-1.6.1.tar.gz) | `sha256sum dot-bridge-mcp-1.6.1.tar.gz` |
 
 Compare the hash with the line for that filename in `SHA256SUMS.txt`, ignoring letter case. The checksums cover only the two named assets. GitHub generates its **Source code** archives separately. If the hash matches, run the extraction command for your operating system from the download directory.
 
 ```powershell
 # Windows
-Expand-Archive -LiteralPath ./dot-bridge-mcp-1.6.0.zip -DestinationPath .
+Expand-Archive -LiteralPath ./dot-bridge-mcp-1.6.1.zip -DestinationPath .
 ```
 
 ```sh
 # macOS / Linux
-tar -xzf dot-bridge-mcp-1.6.0.tar.gz
+tar -xzf dot-bridge-mcp-1.6.1.tar.gz
 ```
 
 **Git alternative.** Skip the download and extraction steps if you clone the release tag.
 
 ```sh
-git clone --branch v1.6.0 --depth 1 https://github.com/qinyin233/mcp-cloud-bridge.git dot-bridge-mcp-1.6.0
+git clone --branch v1.6.1 --depth 1 https://github.com/qinyin233/mcp-cloud-bridge.git dot-bridge-mcp-1.6.1
 ```
 
-**Verify your installation.** Both methods create the same project directory. Run the following from its parent directory. Expect `dot-bridge-mcp`, version `1.6.0`, a passing test suite and the helper’s usage text.
+**Verify your installation.** Both methods create the same project directory. Run the following from its parent directory. Expect `dot-bridge-mcp`, version `1.6.1`, a passing test suite and the helper’s usage text.
 
 ```sh
-cd dot-bridge-mcp-1.6.0
+cd dot-bridge-mcp-1.6.1
 node --version
 npm pkg get name version
 npm test
@@ -159,6 +159,8 @@ Run the start and status commands for your OS in order. The launchers use the `d
 | Start | `pwsh -File ./deploy/windows/start-local.ps1 -TunnelName dot-bridge` | `TUNNEL_NAME=dot-bridge sh deploy/unix/start-local.sh` |
 | Status | `pwsh -File ./deploy/windows/status-local.ps1` | `sh deploy/unix/status-local.sh` |
 | Stop | `pwsh -File ./deploy/windows/stop-local.ps1` | `sh deploy/unix/stop-local.sh` |
+
+**Windows PID reuse.** If Windows assigns a saved PID to a newer process with a different executable name, the launcher ignores the stale record and leaves that process running. If the status still shows `UNVERIFIED`, check the recorded start time, executable path and project entry point before retrying. Avoid stopping every process named `node.exe` or `cloudflared.exe`.
 
 Check both processes. For Codex repeat `npm run check-codex -- --live`. A local check alone cannot prove cloud access. Public requests from an unapproved IP may receive 404 by design.
 

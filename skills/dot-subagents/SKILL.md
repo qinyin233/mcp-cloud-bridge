@@ -3,7 +3,7 @@ name: dot-subagents
 description: Delegate reasoning, debugging, reviews, multimodal inspection, or coding and testing to a native ChatGPT Dot subagent via dot-bridge. Choose the requested model and effort, wait quietly for completion and verify the verbatim output.
 ---
 
-# Using Dot Native Subagents (`dot-bridge` MCP v1.6.0)
+# Using Dot Native Subagents (`dot-bridge` MCP v1.6.1)
 
 Use this workflow when the user asks to delegate to ChatGPT Dot or a Dot subagent, or when a heavy task benefits from delegating to `dot-subagent`.
 
